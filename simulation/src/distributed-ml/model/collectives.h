@@ -108,6 +108,11 @@ namespace ns3 {
 		// several messages, and each needs its own lane countdown, so this is part of the key
 		// into m_recvLanesLeft. 0 when the step is not split.
 		uint16_t part;
+		// Fused reductions (rrs / rrcs): arrivals are added into accumBuf (+ dstByteShift) as they
+		// land, whole elements at a time (reducedBytes so far; the raw bytes wait in scratchBuf
+		// until an element is complete), and the op forwards from there. nullptr otherwise.
+		uint8_t* accumBuf = nullptr;
+		uint32_t reducedBytes = 0;
 		PendingTransfer(): bid(-1), sid(-1), receivedBytes(0), pendingBytes(0), op(-1), srcBuf(3), srcOffset(-1), dstBuf(3), dstOffset(-1), scratchBuf(nullptr), dstByteShift(0), gridByteOff(0), part(0){}
 		PendingTransfer(int16_t bId, int16_t sId, uint32_t bytes, int8_t Op, uint16_t srcbuf, uint16_t srcoff, uint16_t dstbuf, int16_t dstoff): bid(bId), sid(sId),
 										receivedBytes(0), pendingBytes(bytes), op(Op), srcBuf(srcbuf), srcOffset(srcoff), dstBuf(dstbuf), dstOffset(dstoff), scratchBuf(nullptr), dstByteShift(0), gridByteOff(0), part(0){}
@@ -157,6 +162,9 @@ namespace ns3 {
 		std::vector<uint32_t> recvLanded;  // per receive lane: bytes of its slice landed so far
 		std::vector<uint32_t> sendFwd;     // per send lane: transfer byte offset forwarded up to
 		std::vector<Ptr<RdmaQueuePair>>* qps = nullptr; // the send connection's lanes
+		// Where the forwarded bytes are read from: nullptr = the op's dst (rcs); rrcs's dst, which
+		// holds src (+) arrival; or rrs's private buffer (src (+) arrival, stored nowhere else).
+		uint8_t* fwdBase = nullptr;
 	};
 
 	// One RDMA message waiting out the SendOverhead before it reaches its qp. Bundled because
@@ -247,9 +255,15 @@ namespace ns3 {
 			// its netFlag and network gate fire once the forwarded bytes have drained. RDMA send
 			// peers only (unicast or multicast); InterpretAlgo rejects anything else.
 			void RecvCpSend(int16_t bid, int16_t sid, int16_t sendpeer, int16_t recvpeer, uint32_t nElems, uint16_t dstbuf, int16_t dstoff, uint32_t mscclFlowId, double rateGBps, uint32_t gridByteOff, uint32_t iter, uint16_t part);
-			void RecvRedSend(int16_t bid, int16_t sid, int16_t sendpeer, int16_t recvpeer, uint32_t nElems);
-			void RecvRedCp(int16_t bid, int16_t sid, int16_t recvpeer, uint32_t nElems, uint16_t dstbuf, int16_t dstoff, uint32_t gridByteOff = 0, uint16_t part = 0);
-			void RecvRedCpSend(int16_t bid, int16_t sid, int16_t sendpeer, int16_t recvpeer, uint32_t nElems);
+			// Fused receive-reduce-forward, the kernel's prims.recvReduceSend ("rrs": src (+) arrival
+			// is forwarded, nothing stored) and recvReduceCopySend ("rrcs": dst = src (+) arrival,
+			// and forwarded). Sliced and forwarded exactly as rcs (FusedForward); the reduction
+			// itself costs no time, as for rrc and re.
+			void RecvRedSend(int16_t bid, int16_t sid, int16_t sendpeer, int16_t recvpeer, uint32_t nElems, uint16_t srcbuf, int16_t srcoff, uint32_t mscclFlowId, double rateGBps, uint32_t gridByteOff, uint32_t iter, uint16_t part);
+			// rrc: dst = src (+) arrival (the kernel's recvReduceCopy). src is copied into dst when the
+			// step posts (its dependencies are met by then), and the arrival is added on landing.
+			void RecvRedCp(int16_t bid, int16_t sid, int16_t recvpeer, uint32_t nElems, uint16_t dstbuf, int16_t dstoff, uint32_t gridByteOff = 0, uint16_t part = 0, uint16_t srcbuf = 3, int16_t srcoff = -1);
+			void RecvRedCpSend(int16_t bid, int16_t sid, int16_t sendpeer, int16_t recvpeer, uint32_t nElems, uint16_t srcbuf, int16_t srcoff, uint16_t dstbuf, int16_t dstoff, uint32_t mscclFlowId, double rateGBps, uint32_t gridByteOff, uint32_t iter, uint16_t part);
 			#ifdef FLOW_ID_TEST
 			uint32_t GetFlowId(int src, int dst);
 			void SetFlowIdTable(std::map<std::pair<int, int>, uint32_t>* table);
@@ -321,7 +335,7 @@ namespace ns3 {
 			// m_unclaimedBytes for `recvPeer` if any (a full or partial claim, in FIFO byte
 			// order), else registers a new pending recv (m_pendingRecvQueue) to be matched by
 			// a future arrival.
-			void ClaimOrRegisterPendingRecv(int16_t bid, int16_t sid, int16_t recvPeer, uint32_t nElems, uint16_t dstbuf, int16_t dstoff, int8_t op, uint32_t gridByteOff, uint16_t part);
+			void ClaimOrRegisterPendingRecv(int16_t bid, int16_t sid, int16_t recvPeer, uint32_t nElems, uint16_t dstbuf, int16_t dstoff, int8_t op, uint32_t gridByteOff, uint16_t part, uint8_t* accum = nullptr);
 			// The send connection's lanes for threadblock `bid` sending to `sendpeer` (a unicast
 			// peer, or MSCCL_PEER_MULTICAST for the threadblock's tree). Fatal if none was set up.
 			std::vector<Ptr<RdmaQueuePair>>& ResolveSendQps(int16_t bid, int16_t sendpeer);
@@ -441,6 +455,12 @@ namespace ns3 {
 			// for the same reason as m_recvLanesLeft: the op completes on its receive side, so its
 			// threadblock stays busy until the entry is gone.
 			std::map<std::tuple<int16_t, int16_t, uint16_t>, FusedForward> m_fusedFwd;
+			// rrs forwarding buffers; RdmaHw reads a message's bytes as it builds packets, so they
+			// live until the channel closes.
+			std::vector<uint8_t*> m_fusedRedBufs;
+			// rcs / rrs / rrcs: post the forwarding state, then the receive (accum = where a
+			// reduction's arrivals are added and the forward is read from; nullptr for rcs).
+			void PostFused(int8_t op, int16_t bid, int16_t sid, int16_t sendpeer, int16_t recvpeer, uint32_t nElems, uint16_t dstbuf, int16_t dstoff, uint8_t* accum, uint32_t mscclFlowId, double rateGBps, uint32_t gridByteOff, uint32_t iter, uint16_t part);
 			#ifdef FLOW_ID_TEST
 			std::map<std::pair<int, int>, uint32_t>* m_flowIds;
 			uint32_t m_flowId_counter = 0;

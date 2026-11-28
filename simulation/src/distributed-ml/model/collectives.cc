@@ -223,7 +223,22 @@ namespace ns3 {
 		auto& pendingQ = m_pendingRecvQueue[laneKey];
 		if (!pendingQ.empty()){
 			PendingTransfer& cur = pendingQ.front();
-			if (m_app->GetCorrectnessCheck()){
+			const bool fusedRed = cur.op == MSCCL_RECV_REDUCE_SEND || cur.op == MSCCL_RECV_REDUCE_COPY_SEND;
+			if (fusedRed){
+				// Add whole elements as they complete (a fragment need not end on one), so the
+				// forward below only ever reads finished sums.
+				const uint32_t got = cur.receivedBytes + fragSize;
+				const uint32_t elem = DataType::GetSizeBytes(m_dataType);
+				const uint32_t upTo = got >= cur.pendingBytes ? cur.pendingBytes : got / elem * elem;
+				if (m_app->GetCorrectnessCheck()){
+					if (cur.scratchBuf == nullptr) cur.scratchBuf = (uint8_t*) malloc(cur.pendingBytes);
+					memcpy(cur.scratchBuf + cur.receivedBytes, payload, fragSize);
+					if (upTo > cur.reducedBytes)
+						ReduceAdd(cur.accumBuf + cur.dstByteShift + cur.reducedBytes, cur.scratchBuf + cur.reducedBytes,
+							upTo - cur.reducedBytes, m_dataType);
+				}
+				cur.reducedBytes = std::max(cur.reducedBytes, upTo);
+			} else if (m_app->GetCorrectnessCheck()){
 				if (cur.op == MSCCL_RECV_REDUCE_COPY){
 					if (cur.scratchBuf == nullptr) cur.scratchBuf = (uint8_t*) malloc(cur.pendingBytes);
 					memcpy(cur.scratchBuf + cur.receivedBytes, payload, fragSize);
@@ -241,6 +256,8 @@ namespace ns3 {
 			// completes its last slice has been handed to the send qps.
 			if (cur.op == MSCCL_RECV_COPY_SEND && cur.receivedBytes <= cur.pendingBytes)
 				NoteFusedProgress(cur.bid, cur.sid, cur.part, lane, cur.receivedBytes);
+			if (fusedRed && cur.receivedBytes <= cur.pendingBytes)
+				NoteFusedProgress(cur.bid, cur.sid, cur.part, lane, cur.reducedBytes);
 			if (cur.receivedBytes < cur.pendingBytes) return;
 			if (cur.receivedBytes > cur.pendingBytes){
 				NS_FATAL_ERROR("Node " << m_app->GetNode()->GetId() << ": accumulator overshot for peer " << peer
@@ -255,6 +272,7 @@ namespace ns3 {
 				ReduceAdd(dst + done.dstByteShift, done.scratchBuf, done.pendingBytes, m_dataType);
 				free(done.scratchBuf);
 			}
+			if (fusedRed && done.scratchBuf) free(done.scratchBuf);
 			NS_LOG_INFO("Node " << m_app->GetNode()->GetId() << " chan " << (int)m_id
 				<< ": transfer complete from peer " << peer << " dst=(" << done.dstBuf << "," << done.dstOffset
 				<< ") totalBytes=" << done.pendingBytes << " at t=" << Simulator::Now().GetNanoSeconds());
@@ -278,8 +296,9 @@ namespace ns3 {
 	// shared body of Recv()/RecvRedCp(): claims bytes already sitting in m_unclaimedBytes
 	// for `recvPeer` if any (a full or partial claim, in FIFO byte order), else registers a
 	// new pending recv to be matched by a future arrival.
-	void MscclChannel::ClaimOrRegisterPendingRecv(int16_t bid, int16_t sid, int16_t recvPeer, uint32_t nElems, uint16_t dstbuf, int16_t dstoff, int8_t op, uint32_t gridByteOff, uint16_t part){
-		if (dstoff < 0) NS_FATAL_ERROR("Invalid offset");
+	void MscclChannel::ClaimOrRegisterPendingRecv(int16_t bid, int16_t sid, int16_t recvPeer, uint32_t nElems, uint16_t dstbuf, int16_t dstoff, int8_t op, uint32_t gridByteOff, uint16_t part, uint8_t* accum){
+		const bool fusedRed = op == MSCCL_RECV_REDUCE_SEND || op == MSCCL_RECV_REDUCE_COPY_SEND;
+		if (dstoff < 0 && !fusedRed) NS_FATAL_ERROR("Invalid offset");
 		uint32_t bytes = nElems * DataType::GetSizeBytes(m_dataType);
 
 		// One posted recv per lane. The sender cut this transfer into the same contiguous
@@ -303,9 +322,12 @@ namespace ns3 {
 				// fully available: claim the front `laneBytes` worth, leave any remainder (e.g. the
 				// start of a later transfer that also arrived early) for the next claim
 				if (m_app->GetCorrectnessCheck() && unclaimed.stagingBuf){
-					uint8_t* dst = (uint8_t*) m_app->GetBufferPtr(dstbuf, dstoff, gridByteOff) + laneOff;
-					if (op == MSCCL_RECV_REDUCE_COPY) ReduceAdd(dst, unclaimed.stagingBuf, laneBytes, m_dataType);
-					else memcpy(dst, unclaimed.stagingBuf, laneBytes);
+					if (fusedRed) ReduceAdd(accum + laneOff, unclaimed.stagingBuf, laneBytes, m_dataType);
+					else {
+						uint8_t* dst = (uint8_t*) m_app->GetBufferPtr(dstbuf, dstoff, gridByteOff) + laneOff;
+						if (op == MSCCL_RECV_REDUCE_COPY) ReduceAdd(dst, unclaimed.stagingBuf, laneBytes, m_dataType);
+						else memcpy(dst, unclaimed.stagingBuf, laneBytes);
+					}
 				}
 				uint32_t remaining = unclaimed.gotBytes - laneBytes;
 				if (m_app->GetCorrectnessCheck() && unclaimed.stagingBuf){
@@ -321,7 +343,7 @@ namespace ns3 {
 				ConsumedFromPeer(recvPeer, lane, laneBytes);
 				// An empty lane carries nothing to forward, and may be claimed after the forward has
 				// already finished (and its state gone) on the lanes before it.
-				if (op == MSCCL_RECV_COPY_SEND && laneBytes > 0) NoteFusedProgress(bid, sid, part, lane, laneBytes);
+				if ((op == MSCCL_RECV_COPY_SEND || fusedRed) && laneBytes > 0) NoteFusedProgress(bid, sid, part, lane, laneBytes);
 				NoteRecvLaneComplete(bid, sid, part);
 				continue;
 			}
@@ -330,7 +352,24 @@ namespace ns3 {
 			pt.dstByteShift = laneOff;
 			pt.gridByteOff = gridByteOff;
 			pt.part = part;
-			if (unclaimed.gotBytes > 0){
+			pt.accumBuf = accum;
+			if (unclaimed.gotBytes > 0 && fusedRed){
+				// already streaming in: add the whole elements that arrived, keep the rest raw
+				pt.receivedBytes = unclaimed.gotBytes;
+				const uint32_t elem = DataType::GetSizeBytes(m_dataType);
+				pt.reducedBytes = unclaimed.gotBytes / elem * elem;
+				if (m_app->GetCorrectnessCheck()){
+					pt.scratchBuf = (uint8_t*) malloc(laneBytes);
+					if (unclaimed.stagingBuf){
+						memcpy(pt.scratchBuf, unclaimed.stagingBuf, unclaimed.gotBytes);
+						ReduceAdd(accum + laneOff, pt.scratchBuf, pt.reducedBytes, m_dataType);
+					}
+				}
+				free(unclaimed.stagingBuf);
+				unclaimed.stagingBuf = nullptr;
+				unclaimed.gotBytes = 0;
+				NoteFusedProgress(bid, sid, part, lane, pt.reducedBytes);
+			} else if (unclaimed.gotBytes > 0){
 				// still streaming in: promote to a pending transfer, carrying over what already
 				// arrived, so future fragments from this peer (now matched via m_pendingRecvQueue)
 				// land at the now-known destination
@@ -972,9 +1011,37 @@ namespace ns3 {
 
 	void MscclChannel::RecvCpSend(int16_t bid, int16_t sid, int16_t sendpeer, int16_t recvpeer, uint32_t nElems, uint16_t dstbuf, int16_t dstoff, uint32_t mscclFlowId, double rateGBps, uint32_t gridByteOff, uint32_t iter, uint16_t part){
 		if (dstoff < 0) NS_FATAL_ERROR("Invalid dst offset in RecvCpSend");
+		PostFused(MSCCL_RECV_COPY_SEND, bid, sid, sendpeer, recvpeer, nElems, dstbuf, dstoff, nullptr, mscclFlowId, rateGBps, gridByteOff, iter, part);
+	}
+
+	void MscclChannel::RecvRedSend(int16_t bid, int16_t sid, int16_t sendpeer, int16_t recvpeer, uint32_t nElems, uint16_t srcbuf, int16_t srcoff, uint32_t mscclFlowId, double rateGBps, uint32_t gridByteOff, uint32_t iter, uint16_t part){
+		if (srcoff < 0) NS_FATAL_ERROR("Invalid src offset in RecvRedSend");
+		// src (+) arrival is forwarded and stored nowhere: it is built in a buffer of its own.
+		uint8_t* acc = nullptr;
+		if (m_app->GetCorrectnessCheck() && nElems > 0){
+			const uint32_t bytes = nElems * DataType::GetSizeBytes(m_dataType);
+			acc = (uint8_t*) malloc(bytes);
+			memcpy(acc, m_app->GetBufferPtr(srcbuf, srcoff, gridByteOff), bytes);
+			m_fusedRedBufs.push_back(acc);
+		}
+		PostFused(MSCCL_RECV_REDUCE_SEND, bid, sid, sendpeer, recvpeer, nElems, srcbuf, srcoff, acc, mscclFlowId, rateGBps, gridByteOff, iter, part);
+	}
+
+	void MscclChannel::RecvRedCpSend(int16_t bid, int16_t sid, int16_t sendpeer, int16_t recvpeer, uint32_t nElems, uint16_t srcbuf, int16_t srcoff, uint16_t dstbuf, int16_t dstoff, uint32_t mscclFlowId, double rateGBps, uint32_t gridByteOff, uint32_t iter, uint16_t part){
+		if (srcoff < 0 || dstoff < 0) NS_FATAL_ERROR("Invalid offset in RecvRedCpSend");
+		uint8_t* acc = nullptr;
+		if (m_app->GetCorrectnessCheck() && nElems > 0){
+			acc = (uint8_t*) m_app->GetBufferPtr(dstbuf, dstoff, gridByteOff);
+			const uint8_t* src = (const uint8_t*) m_app->GetBufferPtr(srcbuf, srcoff, gridByteOff);
+			if (src != acc) memmove(acc, src, nElems * DataType::GetSizeBytes(m_dataType));
+		}
+		PostFused(MSCCL_RECV_REDUCE_COPY_SEND, bid, sid, sendpeer, recvpeer, nElems, dstbuf, dstoff, acc, mscclFlowId, rateGBps, gridByteOff, iter, part);
+	}
+
+	void MscclChannel::PostFused(int8_t op, int16_t bid, int16_t sid, int16_t sendpeer, int16_t recvpeer, uint32_t nElems, uint16_t dstbuf, int16_t dstoff, uint8_t* accum, uint32_t mscclFlowId, double rateGBps, uint32_t gridByteOff, uint32_t iter, uint16_t part){
 		if (nElems == 0){
 			// Nothing to forward, so no state and no sentinel: the receive completes at once.
-			ClaimOrRegisterPendingRecv(bid, sid, recvpeer, nElems, dstbuf, dstoff, MSCCL_RECV_COPY_SEND, gridByteOff, part);
+			ClaimOrRegisterPendingRecv(bid, sid, recvpeer, nElems, dstbuf, dstoff, op, gridByteOff, part, accum);
 			return;
 		}
 		auto key = std::make_tuple(bid, sid, part);
@@ -994,6 +1061,7 @@ namespace ns3 {
 		st.rateGBps = rateGBps;
 		st.sliceEnds = FusedSliceEnds(nElems);
 		st.qps = &ResolveSendQps(bid, sendpeer);
+		st.fwdBase = accum;
 		// Same lane count ClaimOrRegisterPendingRecv stripes the receive over.
 		st.recvLanded.assign(m_app->GetRdmaLaneCount(recvpeer), 0);
 		const uint8_t nSend = static_cast<uint8_t>(st.qps->size());
@@ -1016,9 +1084,10 @@ namespace ns3 {
 			<< (int)st.recvLanded.size() << " recv / " << (int)nSend << " send lane(s)"
 			<< " at t=" << Simulator::Now().GetNanoSeconds());
 
-		// The receive itself is an ordinary one into (dstbuf, dstoff): bytes that already arrived
-		// are claimed (and forwarded) inside this call, the rest as they come.
-		ClaimOrRegisterPendingRecv(bid, sid, recvpeer, nElems, dstbuf, dstoff, MSCCL_RECV_COPY_SEND, gridByteOff, part);
+		// The receive itself is an ordinary one into (dstbuf, dstoff), or for a reduction into
+		// accum: bytes that already arrived are claimed (and forwarded) inside this call, the rest
+		// as they come.
+		ClaimOrRegisterPendingRecv(bid, sid, recvpeer, nElems, dstbuf, dstoff, op, gridByteOff, part, accum);
 	}
 
 	void MscclChannel::NoteFusedProgress(int16_t bid, int16_t sid, uint16_t part, uint8_t lane, uint32_t landedBytes){
@@ -1051,8 +1120,8 @@ namespace ns3 {
 		// Same rate split as SendRdma: lanes run concurrently, so each carries its share. Slices
 		// queue back to back on one lane, so each carries the lane's full share.
 		const DataRate paceRate = st.rateGBps > 0.0 ? DataRate((uint64_t)(st.rateGBps * 8e9 / nSend)) : DataRate(0);
-		uint8_t* base = m_app->GetCorrectnessCheck()
-			? (uint8_t*) m_app->GetBufferPtr(st.dstBuf, st.dstOffset, st.gridByteOff) : nullptr;
+		uint8_t* base = !m_app->GetCorrectnessCheck() ? nullptr
+			: st.fwdBase ? st.fwdBase : (uint8_t*) m_app->GetBufferPtr(st.dstBuf, st.dstOffset, st.gridByteOff);
 		const auto sendKey = std::make_tuple(bid, sid, st.iter);
 
 		bool allForwarded = true;
@@ -1088,16 +1157,16 @@ namespace ns3 {
 		NoteSendLaneComplete(bid, sid, iter); // this sub-transfer's sentinel (see RecvCpSend)
 	}
 
-	void MscclChannel::RecvRedSend(int16_t bid, int16_t sid, int16_t sendpeer, int16_t recvpeer, uint32_t nElems){
-	NS_FATAL_ERROR("RecvRedSend not yet implemented");
-	}
-
-	void MscclChannel::RecvRedCp(int16_t bid, int16_t sid, int16_t recvpeer, uint32_t nElems, uint16_t dstbuf, int16_t dstoff, uint32_t gridByteOff, uint16_t part){
+	void MscclChannel::RecvRedCp(int16_t bid, int16_t sid, int16_t recvpeer, uint32_t nElems, uint16_t dstbuf, int16_t dstoff, uint32_t gridByteOff, uint16_t part, uint16_t srcbuf, int16_t srcoff){
+		// dst = src (+) arrival. src is final when the step posts (its dependencies are met), so
+		// it is copied into dst now and the arrival added on landing. A src that is dst (in-place
+		// accumulation) or a dst already seeded with src (the tester's <copy>) is left as is.
+		if (m_app->GetCorrectnessCheck() && srcoff >= 0 && nElems > 0){
+			uint8_t* dst = (uint8_t*) m_app->GetBufferPtr(dstbuf, dstoff, gridByteOff);
+			const uint8_t* src = (const uint8_t*) m_app->GetBufferPtr(srcbuf, srcoff, gridByteOff);
+			if (src != dst) memmove(dst, src, nElems * DataType::GetSizeBytes(m_dataType));
+		}
 		ClaimOrRegisterPendingRecv(bid, sid, recvpeer, nElems, dstbuf, dstoff, MSCCL_RECV_REDUCE_COPY, gridByteOff, part);
-	}
-
-	void MscclChannel::RecvRedCpSend(int16_t bid, int16_t sid, int16_t sendpeer, int16_t recvpeer, uint32_t nElems){
-	NS_FATAL_ERROR("RecvRedCpSend not yet implemented");
 	}
 
 	void MscclChannel::Close(){
@@ -1125,6 +1194,8 @@ namespace ns3 {
 				<< m_app->GetNode()->GetId() << " channel " << (int)m_id << " at application close (first: TB "
 				<< std::get<0>(k) << " step " << std::get<1>(k) << " part " << std::get<2>(k) << ").");
 		}
+		for (uint8_t* b : m_fusedRedBufs) free(b);
+		m_fusedRedBufs.clear();
 		// socket close
 		if (m_listenSocket) m_listenSocket->Close();
 		for (auto& pair: m_sendPeerSockets){
@@ -1648,13 +1719,15 @@ namespace ns3 {
 						tran->mscclFlowId, tran->rate, gridByteOff, iter, part);
 					break;
 				case MSCCL_RECV_REDUCE_SEND:
-					chan->RecvRedSend(bid, sid, sendPeer, recvPeer, nElems);
+					chan->RecvRedSend(bid, sid, sendPeer, static_cast<int16_t>(recvPeer), nElems, srcbuf, partSrcOff,
+						tran->mscclFlowId, tran->rate, gridByteOff, iter, part);
 					break;
 				case MSCCL_RECV_REDUCE_COPY:
-					chan->RecvRedCp(bid, sid, recvPeer, nElems, dstbuf, partDstOff, gridByteOff, part);
+					chan->RecvRedCp(bid, sid, recvPeer, nElems, dstbuf, partDstOff, gridByteOff, part, srcbuf, partSrcOff);
 					break;
 				case MSCCL_RECV_REDUCE_COPY_SEND:
-					chan->RecvRedCpSend(bid, sid, sendPeer, recvPeer, nElems);
+					chan->RecvRedCpSend(bid, sid, sendPeer, static_cast<int16_t>(recvPeer), nElems, srcbuf, partSrcOff, dstbuf, partDstOff,
+						tran->mscclFlowId, tran->rate, gridByteOff, iter, part);
 					break;
 				case MSCCL_LOCAL_COPY:
 					NonTransferHandler(bid, sid, srcbuf, partSrcOff, dstbuf, partDstOff, nElems, MSCCL_LOCAL_COPY, gridByteOff);
@@ -2099,11 +2172,12 @@ namespace ns3 {
 		for (int16_t bid = 0; bid < m_algo->nBlocks; ++bid){
 			const mscclThreadBlock* tb = &m_algo->mscclTBs[bid];
 			for (uint16_t sid = 0; sid < tb->nsteps; ++sid){
-				if (tb->transfers[sid].type != MSCCL_RECV_COPY_SEND) continue;
+				const uint8_t t = tb->transfers[sid].type;
+				if (t != MSCCL_RECV_COPY_SEND && t != MSCCL_RECV_REDUCE_SEND && t != MSCCL_RECV_REDUCE_COPY_SEND) continue;
 				if (tb->nSendPeers < 2 && (tb->sendpeer < 0 || !IsRdmaPeer(tb->sendpeer))){
 					NS_FATAL_ERROR("Node " << GetNode()->GetId() << " TB " << (int)bid << " step " << sid
-						<< " is an rcs whose sendpeer (" << tb->sendpeer << ") is not an RDMA peer;"
-						<< " rcs forwarding is implemented on the RDMA path only.");
+						<< " is a fused receive-and-send (rcs/rrs/rrcs) whose sendpeer (" << tb->sendpeer << ") is not an RDMA peer;"
+						<< " fused forwarding is implemented on the RDMA path only.");
 				}
 			}
 		}

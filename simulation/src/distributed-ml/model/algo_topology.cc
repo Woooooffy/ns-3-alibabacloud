@@ -335,7 +335,9 @@ namespace ns3
 			collType = CollectiveType::BROADCAST;
 	  } else if (strcmp(collectiveType, "alltoall") == 0){
 			collType = CollectiveType::ALLTOALL;
-	  } else if (strcmp(collectiveType, "reduce_scatter") == 0){
+	  } else if (strcmp(collectiveType, "reduce_scatter") == 0 || strcmp(collectiveType, "reducescatter") == 0){
+			// "reducescatter" is the executor's spelling (msccl_parser.cc parses only that one);
+			// "reduce_scatter" is ncclize's. Both name the same collective.
  			collType = CollectiveType::REDUCESCATTER;
 		//	outputNChunksMultiplier = nRanks;
 	  } else if (strcmp(collectiveType, "custom") == 0){

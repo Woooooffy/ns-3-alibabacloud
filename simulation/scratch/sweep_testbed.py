@@ -5,7 +5,7 @@
     scratch/sweep_testbed.py --only teccl-two     # schedules whose name matches a regex
     scratch/sweep_testbed.py --hw <perf>/summary.txt [<perf>/summary.txt ...]   # + comparison
 
-The schedules are scratch/xml_input/testbed_3node_<a2a|ag>_<schedule>.xml, lowered from one day's
+The schedules are scratch/xml_input/testbed_3node_<a2a|ag|rs>_<schedule>.xml, lowered from one day's
 solve. <schedule> is the row name in that day's hardware summary (experiments
 results/testbed/<day>/perf-*/summary.txt) without its size. The cases match scripts/cluster/
 msccl_perf.sbatch in the experiments repo:
@@ -15,8 +15,12 @@ msccl_perf.sbatch in the experiments repo:
   - OptCCL (-K<k>) and ForestColl (-k<k>) are size-independent, so each runs at every --sizes.
     The plain optccl-<coll> file is the same bytes as optccl-<coll>-K16; the hardware has no row for
     it either, so it is skipped.
-  - A schedule using an MSCCL step type the simulator does not implement yet (rrs, rrcs: see
-    UNSUPPORTED_STEPS) is listed as skipped with the reason instead of being run. None does today.
+  - Our planner's schedules (ours-<coll>-<size>MB) carry XML send rates and run paced, as the
+    hardware runs them (NCCL_MSCCL_RATE=1). ours-<coll>-<size>MB+norate is the same XML without
+    its rates, the hardware's unpaced run of it; it runs at <size> too.
+  - A schedule using an MSCCL step type the simulator does not implement yet (see
+    UNSUPPORTED_STEPS) is listed as skipped with the reason instead of being run. None does today:
+    rrs and rrcs (fused receive-reduce-forward) are sliced and forwarded as rcs since 2026-11-28.
     ForestColl's AllGather trees forward with rcs, which runs; --fused-slices sets how it forwards
     (2, the default, is the kernel's recvCopySend: two slices per sub-transfer, each sent once it
     has wholly landed, at least 32 KiB; 1 is store-and-forward of the whole sub-transfer).
@@ -28,8 +32,11 @@ summaries name it: 0.016 / 0.064 / 0.256 are 16 / 64 / 256 KB (C = 16 x 2^10, ..
 nccl-tests buffer is 3 x C for both collectives. The harness's --inputBytes is one rank's
 INPUT, which differs between the two:
 
-    alltoall   a rank sends a chunk to every rank:   --inputBytes = 3 x C
-    allgather  a rank contributes one chunk:         --inputBytes =     C, --coll=allgather
+    alltoall        a rank sends a chunk to every rank:   --inputBytes = 3 x C
+    allgather       a rank contributes one chunk:         --inputBytes =     C, --coll=allgather
+    reduce_scatter  a rank contributes a chunk per rank:  --inputBytes = 3 x C, --coll=reduce_scatter
+                    (rank r ends with the sum of every rank's chunk r; nccl-tests' size is the
+                    send buffer, 3 x C, as for the other two)
 
 The solves and the 2026-11-25 hardware runs (experiments scripts/cluster/msccl_perf.sbatch)
 used DECIMAL sizes instead, C = S x 10^6 bytes: 4.9% smaller at MB sizes and 2.3% at KB sizes.
@@ -82,7 +89,7 @@ RANKS = 3
 SIZES_MB = ["0.016", "0.064", "0.256", "1", "4", "16", "64"]   # the schedules' and summaries' labels
 # MSCCL step types collectives.cc does not implement yet (it aborts on them). A schedule with any
 # of them is reported as skipped, with the reason, rather than run and counted as a failure.
-UNSUPPORTED_STEPS = {"rrs": "RecvRedSend", "rrcs": "RecvRedCpSend"}
+UNSUPPORTED_STEPS = {}
 # FusedSendSlices for rcs steps (--fusedSlices); 2 is the MSCCL kernel's recvCopySend.
 FUSED_SLICES = 2
 # --sendOverheadNs for every run. -1 is testbed_3node's default: the host-staging latency moves off
@@ -118,23 +125,23 @@ def label_of(size):
 
 
 def input_bytes(coll, label):
-    return chunk_bytes(label) * (RANKS if coll == "alltoall" else 1)
+    return chunk_bytes(label) * (1 if coll == "allgather" else RANKS)
 
 
 def cases(sizes, only):
     """(case, xml, coll, size_mb) for every schedule in xml_input, in the hardware's row names."""
     out = []
     for path in sorted(glob.glob(os.path.join(XML_DIR, f"{PROGRAM}_*_*.xml"))):
-        m = re.match(rf"{PROGRAM}_(a2a|ag)_(.+)\.xml$", os.path.basename(path))
+        m = re.match(rf"{PROGRAM}_(a2a|ag|rs)_(.+)\.xml$", os.path.basename(path))
         if not m:
             continue
-        coll = "alltoall" if m.group(1) == "a2a" else "allgather"
+        coll = {"a2a": "alltoall", "ag": "allgather", "rs": "reduce_scatter"}[m.group(1)]
         sched = m.group(2)
         if re.fullmatch(rf"optccl-{coll}", sched):
             continue                                   # identical to optccl-<coll>-K16
         if only and not re.search(only, sched):
             continue
-        s = re.search(r"-([0-9.]+)MB$", sched)
+        s = re.search(r"-([0-9.]+)MB(\+norate)?$", sched)
         for mb in ([s.group(1)] if s else sizes):
             if s and mb not in sizes:
                 continue
@@ -252,7 +259,7 @@ def main():
 
     todo = cases([label_of(x) for x in args.sizes.split(",")], args.only)
     if not todo:
-        sys.exit(f"no {PROGRAM}_<a2a|ag>_*.xml schedules in {XML_DIR} match")
+        sys.exit(f"no {PROGRAM}_<a2a|ag|rs>_*.xml schedules in {XML_DIR} match")
     if args.dry_run:
         for case, xml, coll, mb in todo:
             ib = input_bytes(coll, mb)
@@ -264,7 +271,7 @@ def main():
                   + (f"   SKIP: {','.join(bad)} not in the simulator" if bad else ""))
         print(f"{len(todo)} cases")
         return
-    if not glob.glob(os.path.join(NS3_DIR, "build", "scratch", f"ns3*-{PROGRAM}-*")):
+    if not glob.glob(os.path.join(NS3_DIR, "build", "scratch", f"ns3*-{PROGRAM}*")):
         sys.exit(f"{PROGRAM} is not built: run ./ns3 build scratch/{PROGRAM} in {NS3_DIR} first")
 
     os.makedirs(os.path.join(args.outdir, "runs"), exist_ok=True)
