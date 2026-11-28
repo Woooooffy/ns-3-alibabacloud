@@ -1551,6 +1551,23 @@ namespace ns3 {
 				if (m_correctnessCheck)
 					memcpy(GetBufferPtr(dstbuf, dstoff, gridByteOff), GetBufferPtr(srcbuf, srcoff, gridByteOff), bytes);
 				break;
+			case MSCCL_REDUCE:
+				// `re`: dst += src, the executor's reduce with dst as an operand. The parser fuses
+				// consecutive `re` steps of one threadblock with the same dst into ONE transfer
+				// (numReductions sources, their offsets in reductionSrcOffsets starting at
+				// reductionPointer); every source is added at this sub-transfer's slice offset.
+				if (m_correctnessCheck){
+					mscclThreadBlock* tb = &(m_algo->mscclTBs[bid]);
+					mscclTransfer* tran = &tb->transfers[sid];
+					const int16_t sliceOff = srcoff - tran->srcoffset;
+					const int16_t n = tran->numReductions > 0 ? tran->numReductions : 1;
+					for (int16_t r = 0; r < n; ++r){
+						const int16_t off = (tran->numReductions > 0
+							? tb->reductionSrcOffsets[tran->reductionPointer + r] : tran->srcoffset) + sliceOff;
+						ReduceAdd(GetBufferPtr(dstbuf, dstoff, gridByteOff), GetBufferPtr(srcbuf, off, gridByteOff), bytes, m_dataType);
+					}
+				}
+				break;
 			default:
 				NS_FATAL_ERROR("Not implemented.");
 		}

@@ -294,4 +294,120 @@ namespace ns3{
 	CollectiveTestResult CollectiveTester::VerifyAlltoall(AlgoTopology& topo, size_t input_elts){
 		return VerifyAlltoall(input_elts, topo.GetNInputChunks());
 	}
+
+	// Reductions: rank r's input element e of chunk c holds ReduceValue(r, c * n_per_chunk + e).
+	static inline int32_t ReduceValue(int r, size_t k){ return (int32_t)(131 * r + 7 * k + 1); }
+
+	// Sum over every participant rank of ReduceValue(q, k).
+	static inline int32_t ReduceSum(int P, size_t k){
+		return (int32_t)(131LL * P * (P - 1) / 2 + (long long) P * (7LL * k + 1));
+	}
+
+	void CollectiveTester::SetupReduceScatter(size_t input_elts, int n_chunks, int scratch_chunks){
+		int P = m_nParticipants;
+		NS_ASSERT_MSG(m_relays.empty() && P == m_n_apps, "ReduceScatter check needs every rank to participate");
+		NS_ASSERT_MSG((input_elts % n_chunks) == 0 && (n_chunks % P) == 0,
+		              "ReduceScatter input must be P shards of whole chunks");
+		size_t n_per_chunk = input_elts / n_chunks;
+		size_t shard_elts = input_elts / P;
+		size_t scratch_elts = std::max(shard_elts, (size_t) std::max(scratch_chunks, 0) * n_per_chunk);
+		for (int r = 0; r < P; ++r){
+			Ptr<CollectivesApplication> app = DynamicCast<CollectivesApplication>(m_apps.Get(m_participants[r]));
+			app->AllocBuffer(input_elts, app->GetSrcBuffer());
+			app->AllocBuffer(shard_elts, app->GetDstBuffer());
+			app->AllocBuffer(scratch_elts, app->GetScratchBuffer());
+			int32_t* in = (int32_t*) app->GetSrcBuffer()->dataBuffer;
+			int32_t* out = (int32_t*) app->GetDstBuffer()->dataBuffer;
+			for (size_t k = 0; k < input_elts; ++k) in[k] = ReduceValue(r, k);
+			for (size_t k = 0; k < shard_elts; ++k) out[k] = in[r * shard_elts + k];   // the <copy>
+			memset(app->GetScratchBuffer()->dataBuffer, 0, scratch_elts * sizeof(int32_t));
+			DumpIfVerbose(app, app->GetSrcBuffer());
+		}
+	}
+
+	CollectiveTestResult CollectiveTester::VerifyReduceScatter(size_t input_elts, int n_chunks){
+		int P = m_nParticipants;
+		size_t shard_elts = input_elts / P;
+		bool correct = true, keepScanning = true;
+		m_mismatchesLogged = 0;
+		for (int r = 0; r < P && keepScanning; ++r){
+			Ptr<CollectivesApplication> app = DynamicCast<CollectivesApplication>(m_apps.Get(m_participants[r]));
+			DataBuffer* buf = app->GetDstBuffer();
+			int32_t* out = (int32_t*) buf->dataBuffer;
+			for (size_t k = 0; k < shard_elts; ++k){
+				int32_t want = ReduceSum(P, r * shard_elts + k);
+				if (out[k] != want){
+					correct = false;
+					if (!NoteMismatch(m_participants[r], k, want, out[k])){ keepScanning = false; break; }
+				}
+			}
+			DumpIfVerbose(app, buf);
+		}
+		if (correct){
+			m_log << "ReduceScatter result verified." << std::endl;
+			return CollectiveTestResult::TEST_OK;
+		}
+		m_log << "ReduceScatter incorrect." << std::endl;
+		return CollectiveTestResult::TEST_FAILED;
+	}
+
+	void CollectiveTester::SetupReduceScatter(AlgoTopology& topo, size_t input_elts){
+		SetRelayGpus(RelayAppIndices(topo));
+		SetupReduceScatter(input_elts, topo.GetNInputChunks(), topo.GetNScratchChunks());
+	}
+
+	CollectiveTestResult CollectiveTester::VerifyReduceScatter(AlgoTopology& topo, size_t input_elts){
+		return VerifyReduceScatter(input_elts, topo.GetNInputChunks());
+	}
+
+	void CollectiveTester::SetupReduce(size_t input_elts, int n_chunks, int root, int scratch_chunks){
+		int P = m_nParticipants;
+		NS_ASSERT_MSG(m_relays.empty() && P == m_n_apps, "Reduce check needs every rank to participate");
+		NS_ASSERT_MSG(root >= 0 && root < P, "Reduce root " << root << " out of range");
+		size_t n_per_chunk = input_elts / n_chunks;
+		size_t scratch_elts = std::max(input_elts, (size_t) std::max(scratch_chunks, 0) * n_per_chunk);
+		for (int r = 0; r < P; ++r){
+			Ptr<CollectivesApplication> app = DynamicCast<CollectivesApplication>(m_apps.Get(m_participants[r]));
+			app->AllocBuffer(input_elts, app->GetSrcBuffer());
+			app->AllocBuffer(input_elts, app->GetDstBuffer());
+			app->AllocBuffer(scratch_elts, app->GetScratchBuffer());
+			int32_t* in = (int32_t*) app->GetSrcBuffer()->dataBuffer;
+			int32_t* out = (int32_t*) app->GetDstBuffer()->dataBuffer;
+			for (size_t k = 0; k < input_elts; ++k){
+				in[k] = ReduceValue(r, k);
+				out[k] = r == root ? in[k] : 0;                                         // the <copy>
+			}
+			memset(app->GetScratchBuffer()->dataBuffer, 0, scratch_elts * sizeof(int32_t));
+		}
+	}
+
+	CollectiveTestResult CollectiveTester::VerifyReduce(size_t input_elts, int n_chunks, int root){
+		int P = m_nParticipants;
+		bool correct = true;
+		m_mismatchesLogged = 0;
+		Ptr<CollectivesApplication> app = DynamicCast<CollectivesApplication>(m_apps.Get(m_participants[root]));
+		int32_t* out = (int32_t*) app->GetDstBuffer()->dataBuffer;
+		for (size_t k = 0; k < input_elts; ++k){
+			int32_t want = ReduceSum(P, k);
+			if (out[k] != want){
+				correct = false;
+				if (!NoteMismatch(m_participants[root], k, want, out[k])) break;
+			}
+		}
+		if (correct){
+			m_log << "Reduce result verified." << std::endl;
+			return CollectiveTestResult::TEST_OK;
+		}
+		m_log << "Reduce incorrect." << std::endl;
+		return CollectiveTestResult::TEST_FAILED;
+	}
+
+	void CollectiveTester::SetupReduce(AlgoTopology& topo, size_t input_elts, int root){
+		SetRelayGpus(RelayAppIndices(topo));
+		SetupReduce(input_elts, topo.GetNInputChunks(), root, topo.GetNScratchChunks());
+	}
+
+	CollectiveTestResult CollectiveTester::VerifyReduce(AlgoTopology& topo, size_t input_elts, int root){
+		return VerifyReduce(input_elts, topo.GetNInputChunks(), root);
+	}
 }

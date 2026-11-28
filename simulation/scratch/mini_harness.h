@@ -198,6 +198,7 @@ struct Options {
     // case, even though the TE-CCL files themselves are named with the short suffix that
     // CollSuffix() maps this to.
     std::string coll = "alltoall";
+    int root = 0;            // --coll=reduce only
     // `rate` picks the rate-annotated schedule vs a "_no_rate" ablation of the same solve.
     bool rate = true;
     // Make the per-flow XML "rate" a true target (accumulating token-bucket shaper) rather
@@ -347,7 +348,8 @@ struct Options {
     void AddTo(CommandLine& cmd) {
         cmd.AddValue("inputBytes", "Total input size in bytes (one rank's whole input)", inputBytes);
         cmd.AddValue("label", "Suffix for the congestion-monitor output CSVs", label);
-        cmd.AddValue("coll", "Collective to run: allgather | alltoall", coll);
+        cmd.AddValue("coll", "Collective to run: allgather | alltoall | reduce_scatter | reduce", coll);
+        cmd.AddValue("root", "Root rank of --coll=reduce", root);
         cmd.AddValue("rate", "Use the rate-annotated XML (false = the _no_rate ablation)", rate);
         cmd.AddValue("rateTargeting", "Treat per-flow XML rates as targets, not just caps", rateTargeting);
         cmd.AddValue("flowId", "Network only: carry msccl flow ids and install per-flow switch forwarding from the JSON (does not affect NIC selection)", flowId);
@@ -380,7 +382,12 @@ struct Options {
     // TE-CCL names its outputs with a short collective tag; the scratches and the sweep
     // driver speak the long name. One place to translate, so neither side has to know about
     // the other's spelling.
-    std::string CollSuffix() const { return coll == "allgather" ? "ag" : "a2a"; }
+    std::string CollSuffix() const {
+        if (coll == "allgather") return "ag";
+        if (coll == "reduce_scatter") return "rs";
+        if (coll == "reduce") return "red";
+        return "a2a";
+    }
     bool IsAllgather() const { return coll == "allgather"; }
 
     void Validate() {
@@ -391,8 +398,8 @@ struct Options {
         if (!scenario.empty() && label == stem) label = stem + "_" + scenario;
         if (nicSel != "schedule" && nicSel != "merged" && nicSel != "rr")
             NS_FATAL_ERROR("Unknown --nicSel value '" << nicSel << "' (expected schedule|merged|rr).");
-        if (coll != "allgather" && coll != "alltoall")
-            NS_FATAL_ERROR("Unknown --coll value '" << coll << "' (expected allgather|alltoall).");
+        if (coll != "allgather" && coll != "alltoall" && coll != "reduce_scatter" && coll != "reduce")
+            NS_FATAL_ERROR("Unknown --coll value '" << coll << "' (expected allgather|alltoall|reduce_scatter|reduce).");
         if (mcast != "agg" && mcast != "ud")
             NS_FATAL_ERROR("Unknown --mcast value '" << mcast << "' (expected agg|ud).");
         if (checkLog != "silent" && checkLog != "minimal" && checkLog != "verbose")
@@ -566,8 +573,10 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
     tester.SetMaxMismatches(opt.maxMismatches);
     const bool isAllgather = opt.IsAllgather();
     if (opt.correctness) {
-        if (isAllgather) tester.SetupAllgather(topo, CHUNK_SIZE * N_CHUNKS);
-        else             tester.SetupAlltoall(topo, CHUNK_SIZE * N_CHUNKS);
+        if (isAllgather)                    tester.SetupAllgather(topo, CHUNK_SIZE * N_CHUNKS);
+        else if (opt.coll == "reduce_scatter") tester.SetupReduceScatter(topo, CHUNK_SIZE * N_CHUNKS);
+        else if (opt.coll == "reduce")      tester.SetupReduce(topo, CHUNK_SIZE * N_CHUNKS, opt.root);
+        else                                tester.SetupAlltoall(topo, CHUNK_SIZE * N_CHUNKS);
     } else {
         NS_LOG_UNCOND("Skipping correctness check.");
     }
@@ -795,13 +804,15 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
     RdmaHw::PrintMcastStats(std::cout); // prints nothing unless the schedule multicasts
 
     // algorithm bandwidth: total data moved per rank / time
-    const std::string collName = isAllgather ? "allgather" : "alltoall";
+    const std::string collName = opt.coll;
     std::cout << collName << " algorithm bandwidth: "
               << (double) INPUT_BYTES * N_NODES / simTime.GetSeconds() / 1e9 << " GB/s" << std::endl;
     if (opt.correctness) {
-        CollectiveTestResult res = isAllgather
-            ? tester.VerifyAllgather(topo, CHUNK_SIZE * N_CHUNKS)
-            : tester.VerifyAlltoall(topo, CHUNK_SIZE * N_CHUNKS);
+        CollectiveTestResult res =
+              isAllgather                    ? tester.VerifyAllgather(topo, CHUNK_SIZE * N_CHUNKS)
+            : opt.coll == "reduce_scatter"   ? tester.VerifyReduceScatter(topo, CHUNK_SIZE * N_CHUNKS)
+            : opt.coll == "reduce"           ? tester.VerifyReduce(topo, CHUNK_SIZE * N_CHUNKS, opt.root)
+            :                                  tester.VerifyAlltoall(topo, CHUNK_SIZE * N_CHUNKS);
         if (res == CollectiveTestResult::TEST_OK) std::cout << collName << " verified." << std::endl;
         else std::cout << collName << " incorrect." << std::endl;
     }

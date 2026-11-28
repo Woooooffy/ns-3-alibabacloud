@@ -106,6 +106,21 @@ namespace ns3{
 			// count the setup/verify split into P destination partitions.
 			void SetupAlltoall(AlgoTopology& topo, size_t input_elts);
 			CollectiveTestResult VerifyAlltoall(AlgoTopology& topo, size_t input_elts);
+
+			// ReduceScatter: each participant's input is P shards of n_chunks / P chunks; shard s
+			// is owned by rank s, which ends with the element-wise SUM of every rank's shard s in
+			// its output. Reduce(root): every rank's whole input is summed into the root's output.
+			// The owner's own contribution is seeded into its output here (the simulator does not
+			// run <copy>, as for allgather). Values are distinct per rank, so a contribution
+			// counted twice or missed changes the sum. Every rank must participate.
+			void SetupReduceScatter(size_t input_elts, int n_chunks, int scratch_chunks = 0);
+			CollectiveTestResult VerifyReduceScatter(size_t input_elts, int n_chunks);
+			void SetupReduceScatter(AlgoTopology& topo, size_t input_elts);
+			CollectiveTestResult VerifyReduceScatter(AlgoTopology& topo, size_t input_elts);
+			void SetupReduce(size_t input_elts, int n_chunks, int root, int scratch_chunks = 0);
+			CollectiveTestResult VerifyReduce(size_t input_elts, int n_chunks, int root);
+			void SetupReduce(AlgoTopology& topo, size_t input_elts, int root);
+			CollectiveTestResult VerifyReduce(AlgoTopology& topo, size_t input_elts, int root);
 		private:
 			// (re)builds m_participants / m_nParticipants from m_passive; called by ctor and setter
 			void ComputeParticipants();
