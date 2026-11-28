@@ -134,7 +134,7 @@ void RdmaQueuePair::SetVarWin(bool v){
 	m_var_win = v;
 }
 
-void RdmaQueuePair::PushMessage(uint64_t size, uint8_t* srcDataPtr, uint32_t mscclFlowId, Callback<void> notifyAppFinish, Callback<void> notifyAppSent, DataRate rate){
+void RdmaQueuePair::PushMessage(uint64_t size, uint8_t* srcDataPtr, uint32_t mscclFlowId, Callback<void> notifyAppFinish, Callback<void> notifyAppSent, DataRate rate, uint32_t creditCost){
 	// Wake-from-idle: when a message lands on a qp whose message queue was empty, the qp has
 	// been idle and its m_nextAvail is stale. Under rate targeting (accumulating pacer) start
 	// the shaper clock fresh at Now so no credit banked before the idle gap is applied. Only
@@ -148,6 +148,8 @@ void RdmaQueuePair::PushMessage(uint64_t size, uint8_t* srcDataPtr, uint32_t msc
 	msg.m_srcDataPtr = srcDataPtr;
 	msg.m_mscclFlowId = mscclFlowId;
 	msg.m_rate = rate;
+	m_creditsQueued += creditCost;
+	msg.m_creditSeq = m_creditsQueued;
 	msg.m_notifyAppFinish = notifyAppFinish;
 	msg.m_notifyAppSent = notifyAppSent;
 	m_messages.push_back(msg);
@@ -182,6 +184,11 @@ bool RdmaQueuePair::IsCurMessageFinished(){
 // at index i implies i+1 messages in flight, and i must stay below the limit. Either way the
 // qp reports nothing to send until an ack retires the front message -- and RdmaHw's ack
 // handler calls TriggerTransmit afterwards, which is what re-polls the NIC once credit frees.
+//
+// On a credit-gated qp a third thing stops it: the message snd_nxt sits in needs more receiver
+// credits than have been granted. A message snd_nxt is already inside of was let through
+// earlier, and grants only grow, so this holds back message starts only. Whoever grants the
+// credits re-polls the NIC (TriggerTransmit), as the ack handler does.
 const RdmaQueuePair::RdmaMessage* RdmaQueuePair::GetSendingMessage(){
 	uint64_t seq = snd_nxt;
 	for (uint32_t i = 0; i < m_messages.size(); i++){
@@ -189,7 +196,7 @@ const RdmaQueuePair::RdmaMessage* RdmaQueuePair::GetSendingMessage(){
 			return nullptr; // pipelining depth exhausted; wait for an ack to retire the front
 		const RdmaMessage& msg = m_messages[i];
 		if (seq < msg.m_startSeq + msg.m_size)
-			return &msg;
+			return (m_creditGated && msg.m_creditSeq > m_creditsGranted) ? nullptr : &msg;
 	}
 	return nullptr; // everything queued is already on the wire
 }

@@ -17,6 +17,7 @@
 #include <utility>
 #include <unordered_set>
 #include <queue>
+#include <deque>
 #include <tuple>
 #include <fstream>
 #include <iostream>
@@ -171,6 +172,7 @@ namespace ns3 {
 		uint32_t iter;
 		int16_t sendpeer;
 		uint32_t nElems;
+		uint32_t creditCost;
 	};
 
 	// How a connection picks the NIC it is bound to. Deliberately an explicit three-way choice
@@ -330,8 +332,29 @@ namespace ns3 {
 			// (see the definition).
 			// With a SendOverhead, the message reaches the qp that long after this call (see
 			// PushLaneMessageNow): every RDMA message, plain send or rcs forward, passes here once.
-			void PushLaneMessage(Ptr<RdmaQueuePair> qp, uint32_t bytes, uint8_t* srcDataPtr, uint32_t mscclFlowId, DataRate paceRate, int16_t bid, int16_t sid, uint32_t iter, int16_t sendpeer, uint32_t nElems, bool deferWake = false);
-			void PushLaneMessageNow(Ptr<RdmaQueuePair> qp, uint32_t bytes, uint8_t* srcDataPtr, uint32_t mscclFlowId, DataRate paceRate, int16_t bid, int16_t sid, uint32_t iter, int16_t sendpeer, uint32_t nElems, bool deferWake);
+			// creditCost is how many of the connection's SendCredits the message takes: 1 for the
+			// first message of an op on its lane, 0 for an rcs op's later slices (see SendCredits).
+			void PushLaneMessage(Ptr<RdmaQueuePair> qp, uint32_t bytes, uint8_t* srcDataPtr, uint32_t mscclFlowId, DataRate paceRate, int16_t bid, int16_t sid, uint32_t iter, int16_t sendpeer, uint32_t nElems, uint32_t creditCost, bool deferWake = false);
+			void PushLaneMessageNow(Ptr<RdmaQueuePair> qp, uint32_t bytes, uint8_t* srcDataPtr, uint32_t mscclFlowId, DataRate paceRate, int16_t bid, int16_t sid, uint32_t iter, int16_t sendpeer, uint32_t nElems, uint32_t creditCost, bool deferWake);
+			// SendCredits, receiving side: this channel has consumed one op's slice on `lane` from
+			// `peer`. Over RDMA it posts a credit on its credit qp back to `peer` CreditPostDelay
+			// later (PostCredit); over a direct link, `peer`'s channel gets the credit
+			// P2pCreditDelay later (GrantSocketCredit). A no-op with credits off, for a byte count
+			// of 0 (nothing was sent for it), and for a UD multicast tree (no credit qp).
+			void ConsumedFromPeer(int16_t peer, uint8_t lane, uint32_t bytes);
+			// SendCredits, receiving side: one credit, a MSCCL_CREDIT_BYTES message, on `creditQp`.
+			void PostCredit(Ptr<RdmaQueuePair> creditQp);
+			// SendCredits, sending side, at connection setup: gives `peer` its credit qp back to
+			// this channel for lane `lane`, and hangs this end's rx qp for it on OnCreditBytes.
+			// `dataQp` is the qp the credits gate: the unicast lane's, or, with memberIdx >= 0, the
+			// multicast tree `group`'s, whose receiver `peer` is at index memberIdx.
+			void SetupCreditReturn(int16_t peer, uint8_t lane, Ptr<RdmaQueuePair> dataQp, int memberIdx, const std::vector<int16_t>& group);
+			// SendCredits, sending side: `bytes` of credit messages arrived from `peer` on lane
+			// `lane`'s credit qp. Runs inside RdmaHw's receive callback.
+			void OnCreditBytes(int16_t peer, uint8_t lane, uint32_t bytes);
+			// SendCredits, sending side, direct-link path: one credit back from `peer`; releases
+			// the sends parked on it (m_sockParked).
+			void GrantSocketCredit(int16_t peer);
 			void PushDeferredLaneMessage(DeferredLanePush m); // PushLaneMessageNow, after the overhead
 			void WakeQp(Ptr<RdmaQueuePair> qp); // RdmaHw::TriggerTransmit, as a schedulable member
 			// rcs: `lane`'s slice of sub-transfer (bid, sid, part) now has `landedBytes` in place.
@@ -366,6 +389,35 @@ namespace ns3 {
 			// Switch-multicast connections, keyed by receiver set (ascending, as in
 			// mscclThreadBlock::sendPeers). Always one lane: a tree leaves by one NIC.
 			std::map<std::vector<int16_t>, std::vector<Ptr<RdmaQueuePair>>> m_rdmaQpByGroup;
+			// SendCredits, RDMA. Sending side: what a credit arriving from (receiver, lane) gates,
+			// one entry per receiver FIFO this channel feeds (a receiver keeps one FIFO per sender
+			// lane, whichever connection fills it: see SetupCreditReturn). qp is null for a UD
+			// tree's receiver, whose credits are not returned; the entry is there so that another
+			// connection into the same FIFO is caught.
+			struct CreditSink {
+				Ptr<RdmaQueuePair> qp;      // the data qp the credits gate
+				int memberIdx = -1;         // receiver index in `group`, or -1 for a unicast lane
+				std::vector<int16_t> group; // the multicast tree, when memberIdx >= 0
+				uint32_t bytesIn = 0;       // credit bytes received, short of a whole credit
+			};
+			std::map<std::pair<int16_t, uint8_t>, CreditSink> m_creditSinks;
+			// Per RC multicast tree, credits each receiver has returned so far (beyond the initial
+			// SendCredits). The tree's qp is granted the minimum, as its acks are aggregated.
+			std::map<std::vector<int16_t>, std::vector<uint64_t>> m_groupCreditsReturned;
+			// Receiving side: the qp this channel returns credits on, per (sender, lane). Created
+			// by the sender's SetupCreditReturn on this node's RdmaHw; closed in Close().
+			std::map<std::pair<int16_t, uint8_t>, Ptr<RdmaQueuePair>> m_creditQpToSender;
+			// SendCredits, direct-link (socket) path, sending side, per receiving peer: credit costs
+			// of the sends posted so far, credits the receiver has returned, and the sends waiting
+			// for one, each with its fragments (already built, in posting order).
+			struct ParkedSocketSend {
+				uint64_t creditSeq;
+				Ptr<NetDevice> dev;
+				std::queue<PendingFragment> frags;
+			};
+			std::map<int16_t, uint64_t> m_sockCreditsQueued;
+			std::map<int16_t, uint64_t> m_sockCreditsReturned;
+			std::map<int16_t, std::deque<ParkedSocketSend>> m_sockParked;
 			// lanes still outstanding for a (bid, sid) step, recv side and send side.
 			// m_recvLanesLeft is safe to key on (bid, sid) alone under pipelining: a threadblock
 			// stays busy until its recv completes, so it can never have the same step
@@ -482,6 +534,9 @@ namespace ns3 {
 			bool ConnectionCarriesFlowIds(int16_t peer, int8_t chan);
 			uint32_t GetFusedSendSlices() const { return m_fusedSendSlices; }
 			Time GetSendOverhead() const { return m_sendOverhead; }
+			uint32_t GetSendCredits() const { return m_sendCredits; }
+			Time GetCreditPostDelay() const { return m_creditPostDelay; }
+			Time GetP2pCreditDelay() const { return m_p2pCreditDelay; }
 			uint32_t GetProtoChunkBytes() const { return m_protoChunkBytes; }
 			bool GetHonorNetDeps() const { return m_honorNetDeps; }
 			bool GetHonorRemoteDeps() const { return m_honorRemoteDeps; }
@@ -608,6 +663,14 @@ namespace ns3 {
 			// per-message staging cost that would otherwise sit on the GPU-host link as a delay,
 			// where every packet and every ACK would pay it.
 			Time m_sendOverhead = Seconds(0);
+			// SendCredits / CreditPostDelay / P2pCreditDelay attributes: how many ops each
+			// connection lane may have outstanding before its receiver has consumed them, and how
+			// long after the receiver consumes one it posts the credit (RDMA: a message on its
+			// credit qp, which then crosses the network) or the credit reaches the sender (direct
+			// link). 0 credits is the earlier behaviour (only the ack-freed MaxMsgsInFlight window).
+			uint32_t m_sendCredits = 2;
+			Time m_creditPostDelay = Seconds(0);
+			Time m_p2pCreditDelay = Seconds(0);
 			// Threadblocks that must reach the barrier before it releases: those with at least
 			// one step, since a zero-step threadblock never completes a step and so could never
 			// arrive. Computed once in InterpretAlgo.

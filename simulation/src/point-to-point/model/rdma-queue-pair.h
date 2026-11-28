@@ -130,6 +130,9 @@ public:
 		// means no cap and pacing falls back to the qp's congestion-controlled rate.
 		// Like m_mscclFlowId, each message on a persistent qp can carry a different one.
 		DataRate m_rate;
+		// Receiver credits this qp must have been granted, counting this message, before its
+		// first byte may go out (see m_creditGated). 0 on a qp that is not credit-gated.
+		uint64_t m_creditSeq = 0;
 		Callback<void> m_notifyAppFinish;
 		Callback<void> m_notifyAppSent;
 	};
@@ -146,7 +149,17 @@ public:
 	// RTT at every message boundary waiting for the ack that retires the front message. Set
 	// from RdmaHw's MaxMsgsInFlight attribute at qp creation.
 	uint32_t m_maxMsgsInFlight = 1;
-	void PushMessage(uint64_t size, uint8_t* srcDataPtr, uint32_t mscclFlowId, Callback<void> notifyAppFinish, Callback<void> notifyAppSent, DataRate rate = DataRate(0));
+	// Receiver-granted credits, for a connection whose receiver frees buffer space only when its
+	// application has consumed a message (MSCCL's send FIFO: see CollectivesApplication's
+	// SendCredits). Unlike m_maxMsgsInFlight, which an ACK frees, a credit comes back only
+	// through GrantCredits. A message may start once the credits granted so far cover its
+	// m_creditSeq; one already started always finishes. Off (false) on every other qp.
+	bool m_creditGated = false;
+	uint64_t m_creditsQueued = 0;  // sum of the credit costs of every message pushed so far
+	uint64_t m_creditsGranted = 0; // credits the receiver has granted so far, the initial ones included
+	void GrantCredits(uint32_t n) { m_creditsGranted += n; }
+	// creditCost: how many credits this message takes (only counted on a credit-gated qp).
+	void PushMessage(uint64_t size, uint8_t* srcDataPtr, uint32_t mscclFlowId, Callback<void> notifyAppFinish, Callback<void> notifyAppSent, DataRate rate = DataRate(0), uint32_t creditCost = 0);
 	void FinishMessage(); // pops the front message, fires its m_notifyAppFinish
 	bool IsCurMessageFinished(); // snd_una >= front.m_startSeq + front.m_size
 	// The message snd_nxt currently falls in -- the one whose bytes the next packet carries --

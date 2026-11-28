@@ -317,6 +317,14 @@ struct Options {
     // value means "let the scratch derive it", and the scratch must resolve it before Run (see
     // testbed_3node.cc, which moves the host-staging latency off the GPU-host links into it).
     int64_t sendOverheadNs = 0;
+    // Receiver credits per connection lane (CollectivesApplication's SendCredits): the MSCCL
+    // kernel's FIFO holds 2 ops. How long after the receiver consumes an op it posts the credit
+    // over RDMA (CreditPostDelay; the 64-byte message's trip back is simulated), and how long a
+    // direct link's credit takes (P2pCreditDelay). 0 credits leaves only the ack-freed
+    // MaxMsgsInFlight window, the model before credits.
+    uint32_t sendCredits = 2;
+    int64_t creditPostNs = 0;
+    int64_t p2pCreditNs = 0;
     // Reliability of switch-multicast connections (schedules with <tb send="a,b,...">); inert
     // otherwise. agg: every receiver acks, the sender advances on the slowest one. ud: no acks
     // on the multicast connection (unicast keeps them), loss unrecoverable. --l2Ack=0 removes
@@ -356,6 +364,9 @@ struct Options {
         cmd.AddValue("correctness", "Run the collective correctness check (cheap at these sizes, so on by default)", correctness);
         cmd.AddValue("protoChunkBytes", "Pipelining granularity in bytes; 0 disables pipelining", protoChunkBytes);
         cmd.AddValue("sendOverheadNs", "Per-message send overhead in ns: each message reaches the NIC this long after its send is posted (concurrently for messages posted together; ACKs never pay it). Negative = the scratch's derived value, where it has one", sendOverheadNs);
+        cmd.AddValue("sendCredits", "Ops a connection lane may have outstanding until its receiver consumes them (MSCCL's FIFO: 2); 0 = no such limit", sendCredits);
+        cmd.AddValue("creditPostNs", "With --sendCredits, RDMA: ns from the receiver consuming an op to its posting the 64-byte credit message (whose network trip is simulated)", creditPostNs);
+        cmd.AddValue("p2pCreditNs", "With --sendCredits, direct links: ns from the receiver consuming an op to the sender seeing the credit", p2pCreditNs);
         cmd.AddValue("fusedSlices", "Slices an rcs step forwards each sub-transfer in, each once fully landed (2 = MSCCL kernel, 1 = store-and-forward)", fusedSlices);
         cmd.AddValue("syncBlocks", "Barrier all threadblocks at each gridOffset iteration boundary (inert unless --protoChunkBytes makes nLoops > 1)", syncBlocks);
         cmd.AddValue("maxMsgsInFlight", "Messages a qp may have in flight at once", maxMsgsInFlight);
@@ -524,6 +535,12 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
         NS_FATAL_ERROR("--sendOverheadNs=" << opt.sendOverheadNs << " was never resolved: this scratch "
             "derives no send overhead, so give a value >= 0.");
     app_helper.SetAttribute("SendOverhead", TimeValue(NanoSeconds(opt.sendOverheadNs)));
+    if (opt.creditPostNs < 0 || opt.p2pCreditNs < 0)
+        NS_FATAL_ERROR("--creditPostNs=" << opt.creditPostNs << " and --p2pCreditNs=" << opt.p2pCreditNs
+            << " must be >= 0.");
+    app_helper.SetAttribute("SendCredits", UintegerValue(opt.sendCredits));
+    app_helper.SetAttribute("CreditPostDelay", TimeValue(NanoSeconds(opt.creditPostNs)));
+    app_helper.SetAttribute("P2pCreditDelay", TimeValue(NanoSeconds(opt.p2pCreditNs)));
     app_helper.SetAttribute("NicSelection", StringValue(
         opt.nicSel == "schedule" ? "SCHEDULED" : (opt.nicSel == "merged" ? "MERGED" : "ROUND_ROBIN")));
     app_helper.SetAttribute("NetworkFlowIds", BooleanValue(opt.flowId));
@@ -705,6 +722,12 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
     std::cout << "Remote deps (remotedep/remotenotify): " << (opt.remoteDeps ? "honored" : "skipped") << std::endl;
     std::cout << "Send overhead: " << opt.sendOverheadNs << " ns per message"
               << (opt.sendOverheadNs ? " (on posting, before the NIC; ACKs exempt)" : " (none)") << std::endl;
+    if (opt.sendCredits)
+        std::cout << "Send credits: " << opt.sendCredits << " ops per connection lane; RDMA credit posted "
+                  << opt.creditPostNs << " ns after the receiver consumes an op (64 B, data class), direct-link "
+                  << "credit back after " << opt.p2pCreditNs << " ns" << std::endl;
+    else
+        std::cout << "Send credits: none (only the ack-freed in-flight window)" << std::endl;
     std::cout << "Algorithm XML: " << XML_ALGO << std::endl;
     std::cout << "Switch queue trace: " << (opt.qlenRows ? qlenPath : std::string("(rows off)")) << std::endl;
     std::cout << "Switch peak-queue summary: " << qmaxPath << std::endl;

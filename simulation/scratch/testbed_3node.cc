@@ -62,6 +62,20 @@ int main(int argc, char *argv[]) {
     // the block after the generated topology. -1 derives it there; --sendOverheadNs=0 (or any
     // value >= 0) keeps the generated link delays as they are and uses that overhead instead.
     opt.sendOverheadNs = -1;
+    // The MSCCL kernel's send FIFO: every op takes 4 of a connection's NCCL_STEPS = 8 steps
+    // (genericOp pads it to SlicePerChunk x StepPerSlice), so 2 ops are outstanding per
+    // connection until the receiver consumes them (mini_harness.h's default). The credit comes
+    // back as NCCL's clear-to-send does: the receiving GPU frees the slot, the host proxy sees it
+    // and posts the next receive, and its 64-byte write crosses the network to the sender. The
+    // posting part is --creditPostNs; the trip is simulated (GPU-host 1 us + IB 0.6 us each way
+    // here, ~3.2 us). Calibrated so that each further pair of ops on a connection costs what it
+    // does on the testbed: OptCCL AllGather and AllToAll K4/K8/K16/K32 (2026-11-27 medians of jobs
+    // 327929 and 327952-54) are linear in the pairs, 19.6-19.9 us each at 16 KB and 19.2-19.3 us
+    // at 64 KB. Less the simulated one-way time of one op (3.6 us at 1 KB, 4.6 us at 4 KB), the
+    // way back is 14.6-16.2 us, ~15.5 us; less the credit's own trip, 12.3 us to post it, about
+    // one host's staging overhead (half the send overhead below). --sendCredits=0 is the earlier
+    // model (ack-freed window only).
+    opt.creditPostNs = 12300;
     CommandLine cmd;
     opt.AddTo(cmd);
     cmd.Parse(argc, argv);

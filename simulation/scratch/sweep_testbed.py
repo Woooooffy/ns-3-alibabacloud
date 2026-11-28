@@ -55,6 +55,16 @@ per-message send overhead, so a message still takes the measured 8-byte sendrecv
 end but ACKs don't pay it twice per round trip. 0 is the earlier model, with the latency on the
 links. results.csv records the value, and rows from before that column count as 0.
 
+SEND CREDITS. Every run passes --sendCredits=2 --creditPostNs=CREDIT_POST_NS (--send-credits,
+--credit-post-ns): the MSCCL kernel pads every op to 4 of its connection's NCCL_STEPS = 8 FIFO
+steps, so a connection has 2 ops outstanding until the receiver consumes them, and the next one
+waits for a credit to come back. As NCCL's clear-to-send, the credit is a 64-byte message the
+receiver posts CREDIT_POST_NS after consuming the op, and whose trip back is simulated. On the
+testbed each further pair of ops on a connection costs 19.2-19.9 us (OptCCL AllGather and
+AllToAll K4-K32 at 16 and 64 KB, 2026-11-27), and 12.3 us to post plus the simulated trips
+reproduces that (see testbed_3node.cc). 0 credits is the earlier model, with only the ack-freed
+8-message window. results.csv records both, and older rows count as 0 credits.
+
 Every run keeps the correctness check on (cheap at 3 ranks) and passes --qlenRows=0. Otherwise
 it runs testbed_3node's defaults (--flowId=0 --nicSel=merged, acks on, MTU 4096). Results go to
 sweep_results/testbed_3node_hw/: summary.txt in the hardware summaries' column layout (the
@@ -79,9 +89,12 @@ FUSED_SLICES = 2
 # the GPU-host links into a per-message send overhead (see testbed_3node.cc). 0 is the earlier
 # model, the staging latency as a link delay that every packet and ACK pays.
 SEND_OVERHEAD_NS = -1
+# --sendCredits / --creditPostNs for every run; see SEND CREDITS above.
+SEND_CREDITS = 2
+CREDIT_POST_NS = 12300
 # The MSCCL kernel's gridOffset step on the testbed's runtime; see PIPELINING above.
 PROTO_CHUNK_BYTES = 2 * 1024 * 1024
-FIELDS = ["proto_chunk_bytes", "fused_slices", "send_overhead_ns", "case", "schedule", "coll", "size_mb", "chunk_bytes", "buffer_bytes", "input_bytes", "sim_ns", "sim_us",
+FIELDS = ["proto_chunk_bytes", "fused_slices", "send_overhead_ns", "send_credits", "credit_post_ns", "case", "schedule", "coll", "size_mb", "chunk_bytes", "buffer_bytes", "input_bytes", "sim_ns", "sim_us",
           "sim_GBps", "check", "status"]
 
 
@@ -135,11 +148,12 @@ def unsupported(xml):
     return sorted(t for t in types if t in UNSUPPORTED_STEPS)
 
 
-def run_one(case, xml, coll, mb, outdir, proto, fused, overhead):
+def run_one(case, xml, coll, mb, outdir, proto, fused, overhead, credits, credit_ns):
     chunk = chunk_bytes(mb)
     buf = chunk * RANKS
     ib = input_bytes(coll, mb)
-    row = dict(proto_chunk_bytes=proto, fused_slices=fused, send_overhead_ns=overhead, case=case, schedule=case.rsplit("@", 1)[0], coll=coll, size_mb=mb,
+    row = dict(proto_chunk_bytes=proto, fused_slices=fused, send_overhead_ns=overhead,
+               send_credits=credits, credit_post_ns=credit_ns, case=case, schedule=case.rsplit("@", 1)[0], coll=coll, size_mb=mb,
                chunk_bytes=chunk, buffer_bytes=buf, input_bytes=ib, sim_ns="", sim_us="", sim_GBps="",
                check="none")
     bad = unsupported(xml)
@@ -149,7 +163,8 @@ def run_one(case, xml, coll, mb, outdir, proto, fused, overhead):
         return row
     label = "tb_" + re.sub(r"[^A-Za-z0-9_.-]", "_", case)
     args = [PROGRAM, f"--xml={xml}", f"--coll={coll}", f"--inputBytes={ib}",
-            f"--protoChunkBytes={proto}", f"--fusedSlices={fused}", f"--sendOverheadNs={overhead}", "--correctness=1", "--checkLog=minimal", "--qlenRows=0",
+            f"--protoChunkBytes={proto}", f"--fusedSlices={fused}", f"--sendOverheadNs={overhead}",
+            f"--sendCredits={credits}", f"--creditPostNs={credit_ns}", "--correctness=1", "--checkLog=minimal", "--qlenRows=0",
             f"--label={label}"]
     proc = subprocess.run(["./ns3", "run", "--no-build", " ".join(args)], cwd=NS3_DIR,
                           capture_output=True, text=True)
@@ -221,6 +236,11 @@ def main():
     ap.add_argument("--fused-slices", type=int, default=FUSED_SLICES, metavar="N",
                     help=f"--fusedSlices for every run (default {FUSED_SLICES}, the kernel's recvCopySend; "
                          "1 = store-and-forward). Affects only schedules with rcs steps")
+    ap.add_argument("--send-credits", type=int, default=SEND_CREDITS, metavar="N",
+                    help=f"--sendCredits for every run (default {SEND_CREDITS}, the kernel's send FIFO; "
+                         "0 = only the ack-freed window, the earlier model)")
+    ap.add_argument("--credit-post-ns", type=int, default=CREDIT_POST_NS, metavar="NS",
+                    help=f"--creditPostNs for every run (default {CREDIT_POST_NS})")
     ap.add_argument("--jobs", "-j", type=int, default=os.cpu_count() or 1,
                     help="runs in parallel (default: CPU count); each is single-threaded")
     ap.add_argument("--outdir", default=os.path.join(HERE, "sweep_results", f"{PROGRAM}_hw"))
@@ -239,7 +259,8 @@ def main():
             bad = unsupported(xml)
             print(f"{case:<38} --xml={xml} --coll={coll} --inputBytes={ib} "
                   f"--protoChunkBytes={args.proto_chunk_bytes} --fusedSlices={args.fused_slices} "
-                  f"--sendOverheadNs={args.send_overhead_ns}"
+                  f"--sendOverheadNs={args.send_overhead_ns} --sendCredits={args.send_credits} "
+                  f"--creditPostNs={args.credit_post_ns}"
                   + (f"   SKIP: {','.join(bad)} not in the simulator" if bad else ""))
         print(f"{len(todo)} cases")
         return
@@ -258,7 +279,11 @@ def main():
                     and r.get("proto_chunk_bytes") == str(args.proto_chunk_bytes)
                     and (r.get("fused_slices") or str(FUSED_SLICES)) == str(args.fused_slices)
                     # rows from before this column ran the link-delay model, i.e. 0
-                    and (r.get("send_overhead_ns") or "0") == str(args.send_overhead_ns)}
+                    and (r.get("send_overhead_ns") or "0") == str(args.send_overhead_ns)
+                    # rows from before these columns ran without credits
+                    and (r.get("send_credits") or "0") == str(args.send_credits)
+                    and (r.get("credit_post_ns") or "0") == str(args.credit_post_ns
+                                                                 if args.send_credits else 0)}
     pending = [c for c in todo if c[0] not in done]
     print(f"{len(todo)} cases, {len(todo) - len(pending)} already in {csv_path}, "
           f"running {len(pending)} with {args.jobs} in parallel")
@@ -266,7 +291,8 @@ def main():
     results = dict(done)
     with cf.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         futs = {pool.submit(run_one, *c, args.outdir, args.proto_chunk_bytes, args.fused_slices,
-                            args.send_overhead_ns): c
+                            args.send_overhead_ns, args.send_credits,
+                            args.credit_post_ns if args.send_credits else 0): c
                 for c in pending}
         for i, fut in enumerate(cf.as_completed(futs), 1):
             r = fut.result()

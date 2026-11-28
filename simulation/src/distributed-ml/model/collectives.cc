@@ -21,6 +21,9 @@
 #define MSCCL_RDMA_SPORT_BASE 20000
 #define MSCCL_RDMA_DPORT 21000
 #define MSCCL_RDMA_PG 3
+// One SendCredits credit on the wire: NCCL's clear-to-send, an inline RDMA write of one
+// ncclIbSendFifo element (net_ib.cc, ncclIbPostFifo), 64 bytes.
+#define MSCCL_CREDIT_BYTES 64
 
 // The MSCCL runtime's gridOffset chunk at NCCL's default 4 MiB Simple buffer: 512 KiB per step
 // (buffSize/NCCL_STEPS) x MSCCL_CHUNKSTEPS = 4. Used only where a fused op's slice floor needs a
@@ -246,6 +249,7 @@ namespace ns3 {
 			}
 			PendingTransfer done = cur; // copy out before pop invalidates the reference
 			pendingQ.pop();
+			ConsumedFromPeer(peer, lane, done.pendingBytes);
 			if (m_app->GetCorrectnessCheck() && done.op == MSCCL_RECV_REDUCE_COPY){
 				uint8_t* dst = (uint8_t*) m_app->GetBufferPtr(done.dstBuf, done.dstOffset, done.gridByteOff);
 				ReduceAdd(dst + done.dstByteShift, done.scratchBuf, done.pendingBytes, m_dataType);
@@ -314,6 +318,7 @@ namespace ns3 {
 					}
 				}
 				unclaimed.gotBytes = remaining;
+				ConsumedFromPeer(recvPeer, lane, laneBytes);
 				// An empty lane carries nothing to forward, and may be claimed after the forward has
 				// already finished (and its state gone) on the lanes before it.
 				if (op == MSCCL_RECV_COPY_SEND && laneBytes > 0) NoteFusedProgress(bid, sid, part, lane, laneBytes);
@@ -427,6 +432,18 @@ namespace ns3 {
 		PendingTransfer send(bid, sid, totalWireBytes, MSCCL_SEND, srcbuf, srcoff, dstbuf, dstoff);
 		m_pendingSends[sock].push(send);
 
+		// SendCredits on a direct link (NCCL's P2P transport): the sender writes straight into the
+		// receiver's FIFO, and its threadblock waits in waitPeer until the receiver has consumed
+		// enough of it. Here the op's fragments wait instead, and since a socket send step
+		// completes only when its bytes have gone (SendCallback), its threadblock waits with them.
+		// One credit per op of more than 0 bytes, as on the RDMA path.
+		if (m_app->GetSendCredits() > 0 && totalBytes > 0){
+			const uint64_t seq = ++m_sockCreditsQueued[sendpeer];
+			if (seq > m_app->GetSendCredits() + m_sockCreditsReturned[sendpeer]){
+				m_sockParked[sendpeer].push_back(ParkedSocketSend{seq, dev, std::move(frags)});
+				return;
+			}
+		}
 		// pacing happens per physical device, since multiple channels may share one
 		m_app->QueueFragmentsForDevice(dev, std::move(frags));
 	}
@@ -519,6 +536,11 @@ namespace ns3 {
 				m_app->GetPeerWin(peer), m_app->GetPeerBaseRtt(peer), MSCCL_FLOW_ID_NONE, Callback<void>(), Callback<void>(),
 				nullptr, /* autoClose */ false, pinnedNic);
 			qp->m_emitFlowIdHdr = emitFlowIdHdr;
+			if (m_app->GetSendCredits() > 0){
+				qp->m_creditGated = true;
+				qp->GrantCredits(m_app->GetSendCredits());
+				SetupCreditReturn(peer, lane, qp, -1, {});
+			}
 			qps.push_back(qp);
 		}
 	}
@@ -576,6 +598,19 @@ namespace ns3 {
 			nullptr, /* autoClose */ false, nic, &spec);
 		qp->m_emitFlowIdHdr = true;
 		m_rdmaQpByGroup[group] = std::vector<Ptr<RdmaQueuePair>>{qp};
+		// SendCredits follow the tree's acks. With aggregated acks every receiver returns its own
+		// credits and the tree may start an op once the slowest receiver's have covered it, as
+		// its window advances on the slowest receiver's ack. UD has no acks and no credits: the
+		// tree is not gated, and its receivers return nothing.
+		if (m_app->GetSendCredits() > 0){
+			if (!ud){
+				qp->m_creditGated = true;
+				qp->GrantCredits(m_app->GetSendCredits());
+				m_groupCreditsReturned[group].assign(group.size(), 0);
+			}
+			for (size_t i = 0; i < group.size(); ++i)
+				SetupCreditReturn(group[i], 0, ud ? nullptr : qp, static_cast<int>(i), group);
+		}
 
 		NS_LOG_INFO("Node " << myId << " chan " << (int)m_id << ": established multicast qp (sport=" << sport
 			<< ", " << (ud ? "UD" : "aggregated acks") << ") for TB " << bid << " to " << group.size()
@@ -646,37 +681,163 @@ namespace ns3 {
 		m_app->GetRdmaDriver()->m_rdma->TriggerTransmit(qp);
 	}
 
+	// SendCredits. The sender charges one credit per op per lane (SendRdma, an rcs op's first
+	// slice on the lane, and a socket Send), the receiver returns one per op per lane it consumes,
+	// both only for a lane slice of more than 0 bytes. Both ends cut every op with the same
+	// LaneSlice and consume a connection's ops in posting order, so the two counts stay in step.
+	//
+	// The way back mirrors NCCL. Over RDMA the receiver's proxy, once the GPU has freed the slot,
+	// posts the next receive and writes a 64-byte clear-to-send into the sender's FIFO, on the
+	// connection's own QP and so in the data's traffic class: here, CreditPostDelay after the
+	// recv completes, a MSCCL_CREDIT_BYTES message on the receiver's credit qp for this
+	// connection lane, scheduled and routed like any data. Over a direct link (P2P), the receiver
+	// GPU's head update is a store the sender's GPU polls: here, P2pCreditDelay later, straight
+	// to the sender's channel.
+	void MscclChannel::ConsumedFromPeer(int16_t peer, uint8_t lane, uint32_t bytes){
+		if (bytes == 0 || m_app->GetSendCredits() == 0 || peer < 0) return;
+		if (!m_app->IsRdmaPeer(peer)){
+			Ptr<CollectivesApplication> peerApp =
+				DynamicCast<CollectivesApplication>(NodeList::GetNode(static_cast<uint32_t>(peer))->GetApplication(0));
+			const int16_t me = static_cast<int16_t>(m_app->GetNode()->GetId());
+			Simulator::Schedule(m_app->GetP2pCreditDelay(), &MscclChannel::GrantSocketCredit, peerApp->GetChannel(m_id), me);
+			return;
+		}
+		auto it = m_creditQpToSender.find(std::make_pair(peer, lane));
+		if (it == m_creditQpToSender.end()) return; // a UD tree's receiver
+		// Always a later event, even at 0 delay: this runs inside RdmaHw's receive callback.
+		Simulator::Schedule(m_app->GetCreditPostDelay(), &MscclChannel::PostCredit, this, it->second);
+	}
+
+	void MscclChannel::PostCredit(Ptr<RdmaQueuePair> creditQp){
+		creditQp->PushMessage(MSCCL_CREDIT_BYTES, nullptr, MSCCL_FLOW_ID_NONE, Callback<void>(), Callback<void>());
+		WakeQp(creditQp);
+	}
+
+	// NCCL returns the clear-to-send on the reverse direction of the data QP. A simulated qp is
+	// one-way, so the receiver gets a qp of its own back to this sender, one per connection lane:
+	// same priority group as the data, a sport of the receiver's own (its node-global counter,
+	// so the (sender ip, sport, pg) rx-qp key stays unique), on the receiver's NIC for the lane
+	// as the data qp picks it, and no flow id (nothing routes credits by one). Acked like data.
+	//
+	// A receiver keeps one FIFO per sender lane, whichever connection fills it: a tree's bytes
+	// land on the same lane-0 FIFO as a unicast connection's from the same sender (see
+	// SetupRdmaGroupSendPeer). Its credits then could not say which connection they free, so
+	// two connections into one FIFO are refused with credits on.
+	void MscclChannel::SetupCreditReturn(int16_t peer, uint8_t lane, Ptr<RdmaQueuePair> dataQp, int memberIdx, const std::vector<int16_t>& group){
+		const int16_t myId = static_cast<int16_t>(m_app->GetNode()->GetId());
+		const auto key = std::make_pair(peer, lane);
+		if (m_creditSinks.count(key)){
+			NS_FATAL_ERROR("Node " << myId << " chan " << (int)m_id << ": two connections feed receiver " << peer
+				<< "'s lane-" << (int)lane << " FIFO for this sender (a multicast tree and a unicast connection, or "
+				"two trees, on one channel), so SendCredits cannot tell their ops apart. Run with SendCredits=0.");
+		}
+		CreditSink& sink = m_creditSinks[key];
+		sink.qp = dataQp;
+		sink.memberIdx = memberIdx;
+		sink.group = group;
+		if (!dataQp) return; // UD tree: nothing comes back
+
+		Ptr<CollectivesApplication> peerApp =
+			DynamicCast<CollectivesApplication>(NodeList::GetNode(static_cast<uint32_t>(peer))->GetApplication(0));
+		MscclChannel* peerChan = peerApp->GetChannel(m_id);
+		const uint16_t sport = static_cast<uint16_t>(MSCCL_RDMA_SPORT_BASE + peerApp->AllocateRdmaSport());
+		const Ipv4Address peerIp = peerApp->GetMyIp();       // the credit qp's source
+		const Ipv4Address myIpAtPeer = peerApp->GetPeerIp(myId); // ...and destination
+
+		// This end's rx qp, with SetupRdmaSendPeer's parameter mapping and the roles swapped.
+		Ptr<RdmaRxQueuePair> rxQp = m_app->GetRdmaDriver()->m_rdma->GetRxQp(
+			myIpAtPeer.Get(), peerIp.Get(), MSCCL_RDMA_DPORT, sport, MSCCL_RDMA_PG, true);
+		rxQp->m_perPktFn = [this, peer, lane](const uint8_t* /*payload*/, uint32_t sz, uint64_t /*seqOffset*/){
+			OnCreditBytes(peer, lane, sz);
+		};
+		rxQp->m_expectFlowIdHdr = false;
+
+		// The receiver's NIC for this lane, by the data qp's rule from the receiver's side.
+		uint32_t nic = RdmaQueuePair::NIC_UNPINNED;
+		const uint8_t nLanes = (memberIdx < 0) ? peerApp->GetRdmaLaneCount(myId) : 1;
+		if (nLanes > 1){
+			std::vector<int> nics;
+			peerApp->GetRdmaDriver()->m_rdma->GetNicsToward(myIpAtPeer, nics);
+			if (lane < nics.size()) nic = static_cast<uint32_t>(nics[lane]);
+		} else if (peerApp->GetNicSelection() == NIC_SCHEDULED){
+			DynamicCast<GPU>(peerApp->GetNode())->GetPeerNic(myId, m_id, nic);
+		}
+
+		Ptr<RdmaQueuePair> creditQp = peerApp->GetRdmaDriver()->AddQueuePair(
+			static_cast<uint32_t>(peer), static_cast<uint32_t>(myId), /* tag */ 0, /* size */ 0, MSCCL_RDMA_PG,
+			peerIp, myIpAtPeer, sport, MSCCL_RDMA_DPORT,
+			peerApp->GetPeerWin(myId), peerApp->GetPeerBaseRtt(myId), MSCCL_FLOW_ID_NONE, Callback<void>(), Callback<void>(),
+			nullptr, /* autoClose */ false, nic);
+		creditQp->m_emitFlowIdHdr = false;
+		peerChan->m_creditQpToSender[std::make_pair(myId, lane)] = creditQp;
+
+		NS_LOG_INFO("Node " << peer << " chan " << (int)m_id << ": established credit qp (sport=" << sport
+			<< ") back to sender " << myId << " lane " << (int)lane
+			<< (memberIdx >= 0 ? " (multicast receiver)" : ""));
+	}
+
+	void MscclChannel::OnCreditBytes(int16_t peer, uint8_t lane, uint32_t bytes){
+		CreditSink& sink = m_creditSinks.at(std::make_pair(peer, lane));
+		sink.bytesIn += bytes;
+		const uint32_t n = sink.bytesIn / MSCCL_CREDIT_BYTES;
+		sink.bytesIn %= MSCCL_CREDIT_BYTES;
+		if (n == 0) return;
+		if (sink.memberIdx < 0){
+			sink.qp->GrantCredits(n);
+		} else {
+			std::vector<uint64_t>& back = m_groupCreditsReturned.at(sink.group);
+			const uint64_t before = *std::min_element(back.begin(), back.end());
+			back[sink.memberIdx] += n;
+			const uint64_t after = *std::min_element(back.begin(), back.end());
+			if (after == before) return;
+			sink.qp->GrantCredits(static_cast<uint32_t>(after - before));
+		}
+		// Deferred by one same-time event, for PushLaneMessageNow's reason: waking the data qp
+		// here would put its packet on the wire ahead of the ACK RdmaHw is about to enqueue for
+		// this credit.
+		Simulator::ScheduleNow(&MscclChannel::WakeQp, this, sink.qp);
+	}
+
+	void MscclChannel::GrantSocketCredit(int16_t peer){
+		const uint64_t granted = m_app->GetSendCredits() + ++m_sockCreditsReturned[peer];
+		std::deque<ParkedSocketSend>& parked = m_sockParked[peer];
+		while (!parked.empty() && parked.front().creditSeq <= granted){
+			m_app->QueueFragmentsForDevice(parked.front().dev, std::move(parked.front().frags));
+			parked.pop_front();
+		}
+	}
+
 	// The per-message send overhead (SendOverhead attribute) is charged here, the one place every
 	// RDMA message passes: the message reaches its qp that long after the send was posted. The
 	// send step still completes on posting (SendRdma), so a threadblock posts its next send at
 	// once and messages posted together wait out the overhead concurrently, as the hardware's
 	// staging and proxy work does; nothing but data messages pays it, ACKs included. Messages
 	// posted in order reach a qp in order: same delay, and same-time events run FIFO.
-	void MscclChannel::PushLaneMessage(Ptr<RdmaQueuePair> qp, uint32_t bytes, uint8_t* srcDataPtr, uint32_t mscclFlowId, DataRate paceRate, int16_t bid, int16_t sid, uint32_t iter, int16_t sendpeer, uint32_t nElems, bool deferWake){
+	void MscclChannel::PushLaneMessage(Ptr<RdmaQueuePair> qp, uint32_t bytes, uint8_t* srcDataPtr, uint32_t mscclFlowId, DataRate paceRate, int16_t bid, int16_t sid, uint32_t iter, int16_t sendpeer, uint32_t nElems, uint32_t creditCost, bool deferWake){
 		const Time overhead = m_app->GetSendOverhead();
 		if (overhead.IsStrictlyPositive()){
 			// A later event, so the wake-up no longer runs inside RdmaHw's receive callback and
 			// needs no deferral of its own.
 			Simulator::Schedule(overhead, &MscclChannel::PushDeferredLaneMessage, this,
-				DeferredLanePush{qp, bytes, srcDataPtr, mscclFlowId, paceRate, bid, sid, iter, sendpeer, nElems});
+				DeferredLanePush{qp, bytes, srcDataPtr, mscclFlowId, paceRate, bid, sid, iter, sendpeer, nElems, creditCost});
 			return;
 		}
-		PushLaneMessageNow(qp, bytes, srcDataPtr, mscclFlowId, paceRate, bid, sid, iter, sendpeer, nElems, deferWake);
+		PushLaneMessageNow(qp, bytes, srcDataPtr, mscclFlowId, paceRate, bid, sid, iter, sendpeer, nElems, creditCost, deferWake);
 	}
 
 	void MscclChannel::PushDeferredLaneMessage(DeferredLanePush m){
 		PushLaneMessageNow(m.qp, m.bytes, m.srcDataPtr, m.mscclFlowId, m.paceRate, m.bid, m.sid, m.iter,
-			m.sendpeer, m.nElems, /* deferWake */ false);
+			m.sendpeer, m.nElems, m.creditCost, /* deferWake */ false);
 	}
 
-	void MscclChannel::PushLaneMessageNow(Ptr<RdmaQueuePair> qp, uint32_t bytes, uint8_t* srcDataPtr, uint32_t mscclFlowId, DataRate paceRate, int16_t bid, int16_t sid, uint32_t iter, int16_t sendpeer, uint32_t nElems, bool deferWake){
+	void MscclChannel::PushLaneMessageNow(Ptr<RdmaQueuePair> qp, uint32_t bytes, uint8_t* srcDataPtr, uint32_t mscclFlowId, DataRate paceRate, int16_t bid, int16_t sid, uint32_t iter, int16_t sendpeer, uint32_t nElems, uint32_t creditCost, bool deferWake){
 		// ns-3's Callback<void> can't wrap a capturing lambda here (FunctorCallbackImpl
 		// requires operator!= on the functor, which closures don't have), so bind the
 		// context onto a member-function Callback one argument at a time instead.
 		Callback<void> finishCb = MakeCallback(&MscclChannel::OnRdmaSendComplete, this)
 			.Bind(bid).Bind(sid).Bind(iter).Bind(sendpeer).Bind(nElems);
 
-		qp->PushMessage(bytes, srcDataPtr, mscclFlowId, finishCb, Callback<void>(), paceRate);
+		qp->PushMessage(bytes, srcDataPtr, mscclFlowId, finishCb, Callback<void>(), paceRate, creditCost);
 		// Diagnostic only: record what the schedule asked for at the moment it is asked
 		// for, so a run can report whether its rates were applied, ignored, or (for a
 		// message of a single MTU) not expressible at all. See RdmaHw::PaceStats.
@@ -739,7 +900,7 @@ namespace ns3 {
 			LaneSlice(totalBytes, nLanes, lane, laneOff, laneBytes);
 			if (laneBytes == 0) continue;
 			PushLaneMessage(qps[lane], laneBytes, srcDataPtr ? srcDataPtr + laneOff : nullptr,
-				mscclFlowId, paceRate, bid, sid, iter, sendpeer, nElems);
+				mscclFlowId, paceRate, bid, sid, iter, sendpeer, nElems, /* creditCost */ 1);
 		}
 
 		NS_LOG_INFO("Node " << m_app->GetNode()->GetId() << " chan " << (int)m_id << ": RDMA send to "
@@ -909,8 +1070,10 @@ namespace ns3 {
 				if (!landed(sliceStart, st.sliceEnds[k])) break;
 				const uint32_t pieceEnd = std::min(st.sliceEnds[k], sEnd);
 				m_sendLanesLeft[sendKey] += 1; // retired by OnRdmaSendComplete when it drains
+				// The op's first piece on this lane takes the op's credit; its later slices share it.
 				PushLaneMessage((*st.qps)[j], pieceEnd - pos, base ? base + pos : nullptr,
-					st.mscclFlowId, paceRate, bid, sid, st.iter, st.sendPeer, st.nElems, /* deferWake */ true);
+					st.mscclFlowId, paceRate, bid, sid, st.iter, st.sendPeer, st.nElems,
+					/* creditCost */ pos == sOff ? 1 : 0, /* deferWake */ true);
 				NS_LOG_INFO("Node " << m_app->GetNode()->GetId() << " chan " << (int)m_id << ": rcs forward to "
 					<< st.sendPeer << " bid=" << (int)bid << " sid=" << sid << " part=" << part << " iter=" << st.iter
 					<< " slice " << k << " lane " << (int)j << " bytes [" << pos << "," << pieceEnd << ")/" << st.totalBytes
@@ -976,6 +1139,9 @@ namespace ns3 {
 		}
 		for (auto& pair: m_rdmaQpByPeer){
 			for (Ptr<RdmaQueuePair>& qp : pair.second) m_app->GetRdmaDriver()->CloseQueuePair(qp);
+		}
+		for (auto& pair: m_creditQpToSender){
+			m_app->GetRdmaDriver()->CloseQueuePair(pair.second);
 		}
 	}
 
@@ -1047,6 +1213,42 @@ namespace ns3 {
 					"which every packet and every ACK would pay. 0 (the default) changes nothing.",
 					TimeValue(Seconds(0)),
 					MakeTimeAccessor(&CollectivesApplication::m_sendOverhead),
+					MakeTimeChecker(Seconds(0)))
+				.AddAttribute(
+					"SendCredits",
+					"Ops each connection lane may have outstanding before the receiver has consumed "
+					"them: the MSCCL kernel's FIFO, NCCL_STEPS = 8 steps of which every op takes "
+					"SlicePerChunk x StepPerSlice = 4 (empty slices are padded out), so 2. The receiver "
+					"returns a credit once its recv of an op completes (posted, and its bytes landed); "
+					"an ACK does not free one. An rcs op's slices share their op's credit. RDMA: the "
+					"credit is a 64-byte message on a qp of the receiver's own back to the sender, "
+					"posted CreditPostDelay after the recv completes, in the data's priority group "
+					"(NCCL's clear-to-send); the gate is at the sender's qp, after the SendOverhead, "
+					"and the send step still completes on posting. A multicast tree with aggregated "
+					"acks starts an op once its slowest receiver has returned the credit; a UD tree "
+					"is not gated. Direct link: the credit reaches the sender P2pCreditDelay after the "
+					"recv completes, and the op's fragments, so its send step, wait for it. 0 turns "
+					"credits off (only the ack-freed MaxMsgsInFlight window).",
+					UintegerValue(2),
+					MakeUintegerAccessor(&CollectivesApplication::m_sendCredits),
+					MakeUintegerChecker<uint32_t>())
+				.AddAttribute(
+					"CreditPostDelay",
+					"With SendCredits, RDMA: how long after the receiver's recv of an op completes it "
+					"posts the credit message (on hardware: the receiving GPU frees the slot, the "
+					"proxy sees it and posts the receive with its clear-to-send). The network trip "
+					"after that is simulated. Depends on the transport: host-staged receives pay a "
+					"proxy round on the host, GPUDirect ones less.",
+					TimeValue(Seconds(0)),
+					MakeTimeAccessor(&CollectivesApplication::m_creditPostDelay),
+					MakeTimeChecker(Seconds(0)))
+				.AddAttribute(
+					"P2pCreditDelay",
+					"With SendCredits, direct links: how long after the receiver's recv of an op "
+					"completes the sender sees the credit (on hardware: the receiving GPU's head "
+					"store, read by the sender's GPU over NVLink/PCIe).",
+					TimeValue(Seconds(0)),
+					MakeTimeAccessor(&CollectivesApplication::m_p2pCreditDelay),
 					MakeTimeChecker(Seconds(0)))
 				.AddAttribute(
 					"FusedSendSlices",
