@@ -25,6 +25,13 @@ msccl_perf.sbatch in the experiments repo:
     (2, the default, is the kernel's recvCopySend: two slices per sub-transfer, each sent once it
     has wholly landed, at least 32 KiB; 1 is store-and-forward of the whole sub-transfer).
 
+IN PLACE. Every run passes --MscclInPlace=1, so an XML marked inplace="1" runs in place: the
+parser redirects references to the input/output alias to the output side. The testbed inputs
+are out-of-place files (inplace="0"), which the flag leaves as they are, except schedules that
+have only an in-place file (OptCCL ReduceScatter K32). The simulator models no GPU-local copy,
+so a schedule's in-place and out-of-place files simulate to the same time (checked on every
+AllGather and ReduceScatter at 1 MB, 2026-11-28).
+
 SIZES are base 2: KB = 2^10 bytes, MB = 2^20, nccl-tests' convention and every earlier ns-3
 sweep's. A size is a per-GPU chunk C, written the way the schedule files and the hardware
 summaries name it: 0.016 / 0.064 / 0.256 are 16 / 64 / 256 KB (C = 16 x 2^10, ...), and 1 / 4 /
@@ -171,7 +178,7 @@ def run_one(case, xml, coll, mb, outdir, proto, fused, overhead, credits, credit
     label = "tb_" + re.sub(r"[^A-Za-z0-9_.-]", "_", case)
     args = [PROGRAM, f"--xml={xml}", f"--coll={coll}", f"--inputBytes={ib}",
             f"--protoChunkBytes={proto}", f"--fusedSlices={fused}", f"--sendOverheadNs={overhead}",
-            f"--sendCredits={credits}", f"--creditPostNs={credit_ns}", "--correctness=1", "--checkLog=minimal", "--qlenRows=0",
+            f"--sendCredits={credits}", f"--creditPostNs={credit_ns}", "--MscclInPlace=1", "--correctness=1", "--checkLog=minimal", "--qlenRows=0",
             f"--label={label}"]
     proc = subprocess.run(["./ns3", "run", "--no-build", " ".join(args)], cwd=NS3_DIR,
                           capture_output=True, text=True)

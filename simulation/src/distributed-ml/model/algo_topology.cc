@@ -6,6 +6,8 @@
 #include "json.hpp"
 #include "ns3/switch-node.h"
 #include "ns3/qbb-channel.h"
+#include "ns3/global-value.h"
+#include "ns3/boolean.h"
 #include <algorithm>
 #include <fstream>
 #include <sstream>
@@ -17,6 +19,13 @@
 namespace ns3
 {
 	NS_LOG_COMPONENT_DEFINE("AlgoTopo");
+
+	// Opt-in (--MscclInPlace=1): honour an XML's inplace="1". Off, every XML runs as written, as
+	// before; many older inputs are raw ncclize files that say inplace="1" without meaning it.
+	static GlobalValue g_mscclInPlace("MscclInPlace",
+		"Run XMLs marked inplace=\"1\" in place (allgather, reduce_scatter): references to the "
+		"input/output alias are redirected to the output side",
+		BooleanValue(false), MakeBooleanChecker());
 	#ifdef HAVE_LIBXML2
 	#define XML_GET_PROP_STR(node, prop, out)                    \
   do {                                                       \
@@ -347,6 +356,42 @@ namespace ns3
     	return AlgoParseResult::INVALID_USE_ERROR;
   	}
 
+		// In place (inplace="1" and --MscclInPlace=1; see g_mscclInPlace): the executor makes the output and the
+		// input one buffer. An AllGather's input chunk j is output chunk rank*C + j; a
+		// ReduceScatter's output chunk j is input chunk rank*C + j (C = nchunksperloop / ngpus).
+		// The parser redirects every step's reference to such a cell to the OUTPUT side of the
+		// alias, so the run, the buffers and the tester are those of an out-of-place call; the
+		// tester already seeds each rank's own output cells with its input. Timing is unaffected:
+		// only local buffer names change.
+		bool inPlace = false;
+		{
+			BooleanValue on;
+			g_mscclInPlace.GetValue(on);
+			xmlChar* v = on.Get() ? xmlGetProp(root, BAD_CAST "inplace") : nullptr;
+			if (v){ inPlace = atoi((const char*) v) == 1; xmlFree(v); }
+		}
+		if (inPlace && collType != CollectiveType::ALLGATHER && collType != CollectiveType::REDUCESCATTER){
+			NS_LOG_WARN("MSCCL: in-place " << collectiveType << " is not supported (only allgather and reduce_scatter).");
+			return AlgoParseResult::INVALID_USE_ERROR;
+		}
+		const int perRank = nChunksPerLoop / ngpus;
+		// rank's cell (buf, off .. off+cnt) -> its output-side alias; false if it straddles one.
+		auto alias = [&](int rank, uint8_t& buf, int& off, int cnt) -> bool {
+			if (!inPlace || buf != MSCCL_INPUT_BUFFER) return true;
+			if (collType == CollectiveType::ALLGATHER){
+				buf = MSCCL_OUTPUT_BUFFER;
+				off += rank * perRank;
+				return true;
+			}
+			const int lo = rank * perRank, hi = lo + perRank;
+			if (off >= lo && off + cnt <= hi){
+				buf = MSCCL_OUTPUT_BUFFER;
+				off -= lo;
+				return true;
+			}
+			return off + cnt <= lo || off >= hi;
+		};
+
   	/* ---- Iterate over <gpu> nodes ---- */
   	for (xmlNodePtr gpu = root->children; gpu; gpu = gpu->next) {
     	if (gpu->type != XML_ELEMENT_NODE) continue;
@@ -355,6 +400,9 @@ namespace ns3
     	int gpuId, iChunks, oChunks, sChunks;
     	XML_GET_PROP_INT(gpu, "id", gpuId);
     	XML_GET_PROP_INT(gpu, "i_chunks", iChunks);
+		// An in-place AllGather may declare no input chunks (its input lives in its output, as
+		// ForestColl writes it); its per-rank input is still C chunks, not a relay's none.
+		if (inPlace && collType == CollectiveType::ALLGATHER && iChunks == 0) iChunks = perRank;
     	XML_GET_PROP_INT(gpu, "o_chunks", oChunks);
     	XML_GET_PROP_INT(gpu, "s_chunks", sChunks);
 
@@ -814,6 +862,11 @@ namespace ns3
 					if (res != AlgoParseResult::ALGO_PARSE_SUCCESS) return res;
 					res = mscclGetBufferType(dstbuffer, &dstbufferInt);
 					if (res != AlgoParseResult::ALGO_PARSE_SUCCESS) return res;
+					if (!alias(gpuId, srcbufferInt, srcoffset, count) || !alias(gpuId, dstbufferInt, dstoffset, count)){
+						NS_LOG_WARN("MSCCL: in place, step " << s << " of threadblock (" << bid << ") on GPU (" << gpuId
+							<< ") covers its own input shard only in part; split the step.");
+						return AlgoParseResult::INVALID_USE_ERROR;
+					}
 
 					int continuationOfReductions = 0;
 					// Analyze to see if this is in the same list of reductions for them to be chained
