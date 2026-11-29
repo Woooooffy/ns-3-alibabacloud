@@ -239,6 +239,30 @@ namespace ns3
 	// Every reference must name a real step of a real threadblock on this same GPU, and that
 	// step must be one that actually puts bytes on the wire -- a dependence on a step that
 	// never produces a network completion would park the waiter forever.
+	//
+	// netdeps is a step in the runtime's GLOBAL numbering, the one depid/deps and the published
+	// flags use (CollectivesApplication::TryScheduleNextStep / StepCompletionCallback): every XML
+	// step counts, including the nops the parser folds into the next transfer as extra
+	// dependences and the `re` steps it fuses into one. So it names transfer i exactly when it
+	// equals that transfer's global step, computed here with the runtime's own increments.
+	// Without nops or fused reductions the two numberings coincide.
+	static int16_t GlobalStepOfTransfer(const struct mscclThreadBlock* tb, uint16_t sid){
+		int32_t g = -1;
+		for (uint16_t i = 0; i <= sid; ++i){
+			const struct mscclTransfer& t = tb->transfers[i];
+			g += 1 + (t.numDependences > 0 ? t.numDependences - 1 : 0)
+				+ (t.type == MSCCL_REDUCE && t.numReductions > 0 ? t.numReductions - 1 : 0);
+		}
+		return (int16_t) g;
+	}
+	static int TransferAtGlobalStep(const struct mscclThreadBlock* tb, int16_t step){
+		for (uint16_t i = 0; i < tb->nsteps; ++i){
+			const int16_t g = GlobalStepOfTransfer(tb, i);
+			if (g == step) return i;
+			if (g > step) break;
+		}
+		return -1;
+	}
 	static AlgoParseResult ValidateNetDeps(struct mscclAlgorithm* algo, int gpuId){
 		for (int bid = 0; bid < algo->nBlocks; ++bid){
 			struct mscclThreadBlock* tb = &algo->mscclTBs[bid];
@@ -252,14 +276,16 @@ namespace ns3
 					return AlgoParseResult::INVALID_USE_ERROR;
 				}
 				struct mscclThreadBlock* dep = &algo->mscclTBs[tran->netDepBid];
-				if (tran->netDepStep < 0 || tran->netDepStep >= (int16_t) dep->nsteps){
+				const int depSid = (tran->netDepStep < 0) ? -1 : TransferAtGlobalStep(dep, tran->netDepStep);
+				if (depSid < 0){
 					NS_LOG_WARN("MSCCL: tb " << bid << " step " << sid << " on GPU (" << gpuId
 						<< ") has a network dependence on step " << tran->netDepStep << " of threadblock "
-						<< tran->netDepBid << ", which has only " << dep->nsteps << " steps.");
+						<< tran->netDepBid << ", which is not one of its " << dep->nsteps << " transfers' steps"
+						<< " (counting the nop and fused re steps folded into them).");
 					return AlgoParseResult::INVALID_USE_ERROR;
 				}
 				// Only send-bearing ops signal network completion (MscclChannel::OnRdmaSendComplete).
-				uint8_t t = dep->transfers[tran->netDepStep].type;
+				uint8_t t = dep->transfers[depSid].type;
 				const bool sends = (t == MSCCL_SEND || t == MSCCL_RECV_COPY_SEND
 					|| t == MSCCL_RECV_REDUCE_SEND || t == MSCCL_RECV_REDUCE_COPY_SEND);
 				if (!sends){
@@ -290,14 +316,26 @@ namespace ns3
 		m_nSendSteps = 0;
 		m_nMulticastBlocks = 0;
 		m_nMulticastSendSteps = 0;
+		m_nMergeBlocks = 0;
+		m_nMergeRecvSteps = 0;
+		m_reduceTrees.clear();
+		std::map<uint32_t, std::set<std::pair<uint32_t, int>>> flowSenders; // flow id -> (sending GPU, channel)
 		// Per-connection traffic, keyed (sender, receiver, channel), collected over every GPU so
 		// the two ends of each connection can be compared once all are parsed. The runtime
 		// matches arriving bytes to posted recvs by position on (sender, channel) alone, so a
 		// count disagreement silently misplaces data rather than failing. For a multicast that
 		// check is the only thing standing between a malformed XML and a hang, so it is fatal
 		// there; for unicast it is reported but left non-fatal, as it always has been.
-		struct SendUse { int bid; std::vector<int16_t> group; int steps; long cnt; uint32_t flowId; };
-		struct RecvUse { int steps = 0; long cnt = 0; std::set<uint32_t> flowIds; };
+		struct SendUse {
+			int bid; std::vector<int16_t> group; int steps; long cnt; uint32_t flowId;
+			std::set<uint32_t> flowIds; int stepsWithId; // every send step's id, for in-switch reductions
+		};
+		struct RecvUse {
+			int steps = 0; long cnt = 0; std::set<uint32_t> flowIds;
+			int tbs = 0;                   // receiving threadblocks on this connection
+			int mergedBid = -1;            // the in-switch reduction's tb, if one receives on it
+			std::vector<int16_t> merged;   // ...and its contributor set
+		};
 		std::map<std::tuple<int, int, int>, std::vector<SendUse>> sendUses;
 		std::map<std::tuple<int, int, int>, RecvUse> recvUses;
 		int nRanks = GetNGpuNodes();
@@ -429,9 +467,11 @@ namespace ns3
       	if (xmlStrcmp(tb->name, BAD_CAST "tb") != 0) continue;
 				int bid, recvpeer, sendpeer, channelId;
         XML_GET_PROP_INT(tb, "id", bid);
-        // send may list several receivers (switch multicast); recv never does. Both are parsed
-        // strictly -- see ParseIntList for what atoi used to do to "2,3".
+        // send may list several receivers (switch multicast), and recv several contributors (an
+        // in-switch reduction, the mirror: the switches sum the contributors' streams into one).
+        // Both are parsed strictly -- see ParseIntList for what atoi used to do to "2,3".
         std::vector<int> sendPeerList;
+        std::vector<int> recvPeerList;
         {
           xmlChar* recvProp = xmlGetProp(tb, BAD_CAST "recv");
           xmlChar* sendProp = xmlGetProp(tb, BAD_CAST "send");
@@ -443,10 +483,10 @@ namespace ns3
           const std::string recvRaw((const char*)recvProp), sendRaw((const char*)sendProp);
           xmlFree(recvProp);
           xmlFree(sendProp);
-          std::vector<int> recvList;
-          if (!ParseIntList(recvRaw.c_str(), recvList) || recvList.size() != 1){
+          std::vector<int>& recvList = recvPeerList;
+          if (!ParseIntList(recvRaw.c_str(), recvList)){
             NS_LOG_UNCOND("Algorithm XML: GPU " << gpuId << " tb " << bid << " has recv=\"" << recvRaw
-              << "\"; expected one rank or -1 (only send may list several peers).");
+              << "\"; expected one rank, -1, or a comma-separated list of contributor ranks (in-switch reduction).");
             return AlgoParseResult::INVALID_USE_ERROR;
           }
           if (!ParseIntList(sendRaw.c_str(), sendPeerList)){
@@ -454,7 +494,35 @@ namespace ns3
               << "\"; expected one rank, -1, or a comma-separated list of receiver ranks (multicast).");
             return AlgoParseResult::INVALID_USE_ERROR;
           }
-          recvpeer = recvList[0];
+          if (recvList.size() == 1){
+            recvpeer = recvList[0];
+          } else {
+            // An in-switch reduction: one merged stream from every listed contributor. Validated
+            // in full here, as a multicast's receivers are below, since the single-peer checks
+            // further down cannot see the list.
+            std::sort(recvList.begin(), recvList.end());
+            for (size_t i = 0; i < recvList.size(); ++i){
+              const int p = recvList[i];
+              if (p < 0 || p >= ngpus || p == gpuId || (i > 0 && p == recvList[i - 1])){
+                NS_LOG_UNCOND("Algorithm XML: GPU " << gpuId << " tb " << bid << " has recv=\"" << recvRaw
+                  << "\"; an in-switch reduction's contributors must be distinct ranks of other GPUs in [0, " << ngpus << ").");
+                return AlgoParseResult::INVALID_USE_ERROR;
+              }
+            }
+            if (recvList.size() > MSCCL_MAX_MULTICAST_PEERS){
+              NS_LOG_UNCOND("Algorithm XML: GPU " << gpuId << " tb " << bid << " merges "
+                << recvList.size() << " contributors; at most " << MSCCL_MAX_MULTICAST_PEERS << " are supported.");
+              return AlgoParseResult::INVALID_USE_ERROR;
+            }
+            if (sendRaw != "-1"){
+              // A merged receive is a pure receive: forwarding the sum (rrs/rcs on a merged
+              // stream) is not something ncclize emits, and nothing here would model it.
+              NS_LOG_UNCOND("Algorithm XML: GPU " << gpuId << " tb " << bid << " has recv=\"" << recvRaw
+                << "\" and send=\"" << sendRaw << "\"; an in-switch reduction's threadblock must have send=\"-1\".");
+              return AlgoParseResult::INVALID_USE_ERROR;
+            }
+            recvpeer = MSCCL_PEER_MULTICAST;
+          }
           if (sendPeerList.size() == 1){
             sendpeer = sendPeerList[0];
           } else {
@@ -505,7 +573,7 @@ namespace ns3
 				}
 				struct mscclThreadBlock* sTB = &mscclAlgo->mscclTBs[bid];
 				sTB->nsteps = 0;
-				if (recvpeer < -1 || (sendpeer < -1 && sendPeerList.size() == 1)){
+				if ((recvpeer < -1 && recvPeerList.size() == 1) || (sendpeer < -1 && sendPeerList.size() == 1)){
 					NS_LOG_WARN("MSCCL: wrong recvpeer (" << recvpeer << ") or sendpeer (" << sendpeer << ") in threadblock (" << bid << ") on gpu (" << gpuId << ").");
 					return INVALID_USE_ERROR;
 				}
@@ -531,12 +599,24 @@ namespace ns3
 				for (size_t i = 0; i < tbPeers.size(); ++i) sTB->sendPeers[i] = tbPeers[i];
 				const bool isMulticast = (sendpeer == MSCCL_PEER_MULTICAST);
 				if (isMulticast) ++m_nMulticastBlocks;
+				// Contributor set, ascending: empty, one unicast peer, or an in-switch reduction's list.
+				std::vector<int16_t> tbRecvPeers;
+				if (recvpeer >= 0) tbRecvPeers.push_back((int16_t) recvpeer);
+				else if (recvpeer == MSCCL_PEER_MULTICAST)
+					for (int p : recvPeerList) tbRecvPeers.push_back((int16_t) p);
+				sTB->nRecvPeers = (int16_t) tbRecvPeers.size();
+				for (size_t i = 0; i < tbRecvPeers.size(); ++i) sTB->recvPeers[i] = tbRecvPeers[i];
+				const bool isMerge = (recvpeer == MSCCL_PEER_MULTICAST);
+				if (isMerge) ++m_nMergeBlocks;
 				// Per-threadblock tallies for the cross-GPU connection check after the parse.
 				int tbSendSteps = 0, tbRecvSteps = 0;
 				long tbSendCnt = 0, tbRecvCnt = 0;
 				uint32_t tbSendFlowId = MSCCL_FLOW_ID_NONE;
 				bool tbSendFlowIdsAgree = true;
+				std::set<uint32_t> tbSendFlowIdSet;
+				int tbSendStepsWithId = 0;
 				std::set<uint32_t> tbRecvFlowIds;
+				bool tbMergeFlowIdMissing = false;
 				if (channelId < 0 || channelId >= MAXCHANNELS){
 					NS_LOG_WARN("MSCCL: threadblock (" << bid << ") on GPU (" << gpuId << ") has an invalid channel (" << channelId << ").");
 					return INVALID_USE_ERROR;
@@ -806,6 +886,12 @@ namespace ns3
 						return AlgoParseResult::INVALID_USE_ERROR;
 					}
 
+					if (isMerge && hasSend){
+						NS_LOG_UNCOND("Algorithm XML: GPU " << gpuId << " tb " << bid << " step " << s << " is a \""
+							<< type << "\" in an in-switch reduction's threadblock, which may only receive the merged"
+							<< " stream (r, rrc) and reduce locally.");
+						return AlgoParseResult::INVALID_USE_ERROR;
+					}
 					if (netGate != MSCCL_GATE_NONE || netWait != MSCCL_GATE_NONE){
 						// nop steps never become transfers (see the `transferType != -1` guard below),
 						// so a gate attribute on one would be silently discarded pacing.
@@ -946,9 +1032,18 @@ namespace ns3
 							// route would install one route's rules for the other's packets. The
 							// same route on several channels (replicas) is legitimate and, as
 							// before, the last channel seen is the one recorded.
+							// The exception is an in-switch reduction, whose contributors all send to its one
+							// receiver under the tree's one id: senders that differ but share a single
+							// receiver are tallied here and matched against the merged receives once every
+							// GPU is parsed.
 							if (mscclFlowId != MSCCL_FLOW_ID_NONE){
 								auto prev = m_flowEndpoints.find(mscclFlowId);
-								if (prev != m_flowEndpoints.end()
+								const bool mayMerge = prev != m_flowEndpoints.end() && prev->second.peers == tbPeers
+									&& tbPeers.size() == 1;
+								if (tbPeers.size() == 1) flowSenders[mscclFlowId].emplace((uint32_t) gpuId, (int) channelId);
+								tbSendFlowIdSet.insert(mscclFlowId);
+								++tbSendStepsWithId;
+								if (prev != m_flowEndpoints.end() && !mayMerge
 									&& (prev->second.srcGpu != (uint32_t) gpuId || prev->second.peers != tbPeers)){
 									NS_LOG_UNCOND("Algorithm XML: mscclflowid " << mscclFlowId << " is used by GPU "
 										<< prev->second.srcGpu << " and by GPU " << gpuId << " tb " << bid
@@ -956,8 +1051,9 @@ namespace ns3
 										<< " one route, since switches forward on the id alone.");
 									return AlgoParseResult::INVALID_USE_ERROR;
 								}
-								m_flowEndpoints[mscclFlowId] = FlowEndpoints{
-									(uint32_t) gpuId, (int16_t) sendpeer, channelId, tbPeers};
+								if (prev == m_flowEndpoints.end() || prev->second.srcGpu == (uint32_t) gpuId)
+									m_flowEndpoints[mscclFlowId] = FlowEndpoints{
+										(uint32_t) gpuId, (int16_t) sendpeer, channelId, tbPeers};
 							}
 							// The channel's send-peer summary describes unicast connections only; a
 							// multicast has no single peer to file it under (see the commit below).
@@ -973,7 +1069,7 @@ namespace ns3
 							}
 						}
 						if (hasRecv){
-							if (recvpeer < 0){
+							if (recvpeer < 0 && !isMerge){
 								NS_LOG_WARN("MSCCL: there is a recv in threadblock (" << bid << ") on GPU (" << gpuId <<") without a recvpeer.");
 								return AlgoParseResult::INVALID_USE_ERROR;
 							}
@@ -984,8 +1080,16 @@ namespace ns3
 							++tbRecvSteps;
 							tbRecvCnt += count;
 							if (mscclFlowId != MSCCL_FLOW_ID_NONE) tbRecvFlowIds.insert(mscclFlowId);
-							struct mscclChannelPeerInfo* recvPeerInfo = &mscclChannel->recvPeerInfo[mscclChannel->nRecvPeers];
-							recvPeerInfo->nchunksForPeer[count-1]++;
+							if (isMerge){
+								++m_nMergeRecvSteps;
+								if (mscclFlowId == MSCCL_FLOW_ID_NONE) tbMergeFlowIdMissing = true;
+							}
+							// The channel's recv-peer summary describes unicast connections only, as its
+							// send-peer one does: a merged stream has no single peer to file it under.
+							if (!isMerge){
+								struct mscclChannelPeerInfo* recvPeerInfo = &mscclChannel->recvPeerInfo[mscclChannel->nRecvPeers];
+								recvPeerInfo->nchunksForPeer[count-1]++;
+							}
 							// mscclChannel->nchunksForRecvPeer[mscclChannel->nrecvPeers][count-1]++;
 						}
 
@@ -1052,13 +1156,48 @@ namespace ns3
 				if (tbSendSteps > 0){
 					for (int16_t p : tbPeers)
 						sendUses[std::make_tuple(gpuId, (int) p, channelId)].push_back(
-							SendUse{bid, tbPeers, tbSendSteps, tbSendCnt, tbSendFlowId});
+							SendUse{bid, tbPeers, tbSendSteps, tbSendCnt, tbSendFlowId, tbSendFlowIdSet, tbSendStepsWithId});
+				}
+				if (isMerge && tbRecvSteps > 0){
+					// One reduce tree per threadblock, hence one flow id: it is the id the switches
+					// sum on, so a receive without one, or a second id, names a tree no switch holds.
+					if (tbMergeFlowIdMissing || tbRecvFlowIds.size() != 1){
+						NS_LOG_UNCOND("Algorithm XML: GPU " << gpuId << " tb " << bid << " is an in-switch reduction, but its"
+							<< " receive steps " << (tbMergeFlowIdMissing ? "include one with no mscclflowid" : "carry different mscclflowids")
+							<< ". Every receive of a merged threadblock must carry its reduce tree's one flow id: that id is"
+							<< " what the switches sum on.");
+						return AlgoParseResult::INVALID_USE_ERROR;
+					}
+					const uint32_t fid = *tbRecvFlowIds.begin();
+					auto [it, fresh] = m_reduceTrees.emplace(fid, ReduceTreeUse{gpuId, tbRecvPeers, channelId, {}});
+					if (!fresh && (it->second.dstGpu != gpuId || it->second.contributors != tbRecvPeers || it->second.chan != channelId)){
+						NS_LOG_UNCOND("Algorithm XML: mscclflowid " << fid << " is the in-switch reduction of GPU " << it->second.dstGpu
+							<< " tb receiving on channel " << it->second.chan << " and also of GPU " << gpuId << " tb " << bid
+							<< " on channel " << (int) channelId << ", with " << (it->second.contributors == tbRecvPeers ? "the same" : "different")
+							<< " contributors. A reduce tree's flow id names one receiver, one contributor set and one channel: a switch"
+							<< " pairs the contributors' packets by (flow id, sequence number), which two connections would share.");
+						return AlgoParseResult::INVALID_USE_ERROR;
+					}
 				}
 				if (tbRecvSteps > 0 && recvpeer >= 0){
 					RecvUse& r = recvUses[std::make_tuple(recvpeer, gpuId, channelId)];
 					r.steps += tbRecvSteps;
 					r.cnt += tbRecvCnt;
 					r.flowIds.insert(tbRecvFlowIds.begin(), tbRecvFlowIds.end());
+					++r.tbs;
+				}
+				if (tbRecvSteps > 0 && isMerge){
+					// Every contributor's connection to this GPU on this channel carries the merged
+					// stream, so each is tallied as receiving every merged step.
+					for (int16_t c : tbRecvPeers){
+						RecvUse& r = recvUses[std::make_tuple((int) c, gpuId, channelId)];
+						r.steps += tbRecvSteps;
+						r.cnt += tbRecvCnt;
+						r.flowIds.insert(tbRecvFlowIds.begin(), tbRecvFlowIds.end());
+						++r.tbs;
+						r.mergedBid = bid;
+						r.merged = tbRecvPeers;
+					}
 				}
 				// channel info calculation
 				for (int c = 0; c < MSCCL_MAX_COUNT; c++){
@@ -1159,6 +1298,54 @@ namespace ns3
 			}
 		}
 
+		// In-switch reductions, now that every GPU is parsed: a flow id sent by several GPUs must be
+		// a reduce tree whose merged receive lists exactly those senders, and every contributor of a
+		// tree must send under its id, on its channel, to its receiver. A reduce tree is then no
+		// longer a one-sender route, so it leaves m_flowEndpoints for m_reduceTrees.
+		for (const auto& [fid, senders] : flowSenders){
+			std::set<uint32_t> srcs;
+			for (const auto& sc : senders) srcs.insert(sc.first);
+			if (srcs.size() < 2 || m_reduceTrees.count(fid)) continue;
+			auto ep = m_flowEndpoints.find(fid);
+			NS_LOG_UNCOND("Algorithm XML: mscclflowid " << fid << " is sent by " << srcs.size() << " GPUs (first GPU "
+				<< *srcs.begin() << ", last GPU " << *srcs.rbegin() << ") to GPU " << (ep != m_flowEndpoints.end() ? ep->second.peer : -1)
+				<< ", which receives no in-switch reduction under it (a <tb recv=\"c1,c2,...\">). A flow id must name"
+				<< " one route, since switches forward on the id alone.");
+			return AlgoParseResult::INVALID_USE_ERROR;
+		}
+		for (auto& [fid, tree] : m_reduceTrees){
+			auto sit = flowSenders.find(fid);
+			std::vector<int16_t> sent;
+			bool offChannel = false;
+			if (sit != flowSenders.end()){
+				for (const auto& [g, ch] : sit->second){
+					if (sent.empty() || sent.back() != (int16_t) g) sent.push_back((int16_t) g);
+					offChannel |= (ch != tree.chan);
+				}
+			}
+			auto ep = m_flowEndpoints.find(fid);
+			std::ostringstream tag;
+			tag << "Algorithm XML: GPU " << tree.dstGpu << " receives the in-switch reduction of mscclflowid " << fid
+			    << " from {";
+			for (size_t i = 0; i < tree.contributors.size(); ++i) tag << (i ? "," : "") << tree.contributors[i];
+			tag << "} on channel " << tree.chan;
+			if (sent != tree.contributors){
+				NS_LOG_UNCOND(tag.str() << ", but " << sent.size() << " GPU(s) send under that id. Every contributor must send"
+					<< " its partial under the tree's flow id, and no other GPU may.");
+				return AlgoParseResult::INVALID_USE_ERROR;
+			}
+			if (ep == m_flowEndpoints.end() || ep->second.peers != std::vector<int16_t>{(int16_t) tree.dstGpu}){
+				NS_LOG_UNCOND(tag.str() << ", but its contributors send that id to another GPU.");
+				return AlgoParseResult::INVALID_USE_ERROR;
+			}
+			if (offChannel){
+				NS_LOG_UNCOND(tag.str() << ", but a contributor sends that id on another channel too. The switches pair"
+					<< " the contributors' packets by (flow id, sequence number), which two connections would share.");
+				return AlgoParseResult::INVALID_USE_ERROR;
+			}
+			m_flowEndpoints.erase(ep);
+		}
+
 		// Both ends of every connection, compared now that every GPU is parsed (see sendUses).
 		{
 			auto groupStr = [](const std::vector<int16_t>& g){
@@ -1183,6 +1370,30 @@ namespace ns3
 				const RecvUse& r = (rit == recvUses.end()) ? none : rit->second;
 				std::ostringstream where;
 				where << "GPU " << src << " -> GPU " << dst << " on channel " << chan;
+				if (!r.merged.empty()){
+					// A contributor's connection into an in-switch reduction. Fatal, as for a multicast:
+					// the switches pair the contributors' streams packet by packet, so a second stream on
+					// one of them, or a count that differs, misaligns every packet after it.
+					std::ostringstream tbs;
+					for (size_t i = 0; i < uses.size(); ++i)
+						tbs << (i ? ", " : "") << "tb " << uses[i].bid << " send=\"" << groupStr(uses[i].group) << "\"";
+					if (multicast || uses.size() > 1 || r.tbs > 1){
+						NS_LOG_UNCOND("Algorithm XML: " << where.str() << " carries GPU " << dst << " tb " << r.mergedBid
+							<< "'s in-switch reduction of {" << groupStr(r.merged) << "}, and also " << (r.tbs > 1
+							? std::to_string(r.tbs - 1) + " other receiving threadblock(s)" : "other sends (" + tbs.str() + ")")
+							<< ". A reduce tree must be the only stream on each of its contributors' connections.");
+						return AlgoParseResult::INVALID_USE_ERROR;
+					}
+					if (r.steps != steps || r.cnt != cnt || uses[0].stepsWithId != steps || uses[0].flowIds != r.flowIds){
+						NS_LOG_UNCOND("Algorithm XML: " << where.str() << ": GPU " << src << " tb " << uses[0].bid << " sends "
+							<< steps << " step(s) / " << cnt << " chunk(s) (" << uses[0].stepsWithId << " with a flow id), but GPU "
+							<< dst << " tb " << r.mergedBid << " merges " << r.steps << " step(s) / " << r.cnt << " chunk(s) from {"
+							<< groupStr(r.merged) << "}" << (uses[0].flowIds != r.flowIds ? " under another flow id" : "")
+							<< ". Every contributor must send, op for op and under the tree's flow id, what the merged receive takes.");
+						return AlgoParseResult::INVALID_USE_ERROR;
+					}
+					continue;
+				}
 				if (multicast){
 					// A tree must own its connection. The receiver matches arrivals per (sender,
 					// channel) in post order, so a second stream on it -- a unicast along one of the
@@ -1224,6 +1435,11 @@ namespace ns3
 			for (const auto& [key, r] : recvUses){
 				if (sendUses.count(key)) continue;
 				const auto& [src, dst, chan] = key;
+				if (!r.merged.empty()){
+					NS_LOG_UNCOND("Algorithm XML: GPU " << dst << " tb " << r.mergedBid << " merges {" << groupStr(r.merged)
+						<< "} on channel " << chan << ", but contributor GPU " << src << " sends nothing to it there.");
+					return AlgoParseResult::INVALID_USE_ERROR;
+				}
 				if (unicastMismatches++ == 0){
 					std::ostringstream o;
 					o << "GPU " << src << " -> GPU " << dst << " on channel " << chan << ": 0 send steps vs "
@@ -1239,6 +1455,11 @@ namespace ns3
 			if (m_nMulticastBlocks > 0){
 				NS_LOG_UNCOND("Algorithm XML: " << m_nMulticastBlocks << " switch-multicast threadblock(s) carrying "
 					<< m_nMulticastSendSteps << " send step(s); every receiver posts a matching recv stream.");
+			}
+			if (m_nMergeBlocks > 0){
+				NS_LOG_UNCOND("Algorithm XML: " << m_nMergeBlocks << " in-switch reduction threadblock(s) taking "
+					<< m_nMergeRecvSteps << " merged receive step(s) over " << m_reduceTrees.size()
+					<< " reduce tree(s); every contributor sends a matching stream.");
 			}
 		}
 
@@ -1589,6 +1810,42 @@ namespace ns3
 		std::map<uint32_t, JsonFlow> flows;
 		for (const auto& [fidStr, f] : root["flows"].items()){
 			const uint32_t fid = static_cast<uint32_t>(std::stoul(fidStr));
+			if (f.contains("legs")){
+				// An in-switch reduction (TE-CCL reduction_design.md 8.3.1): every contributor's leg to
+				// the one receiver, merged by the switches where the legs meet.
+				if (!f.contains("dst_gpu") || !f["legs"].is_array() || f["legs"].size() < 2){
+					NS_LOG_UNCOND("Switch JSON: flows[" << fid << "] is an in-switch reduction (\"legs\"), which needs"
+						<< " dst_gpu and at least two legs.");
+					return AlgoParseResult::INVALID_USE_ERROR;
+				}
+				const int dst = f["dst_gpu"].get<int>();
+				JsonFlow jf{-1, {(int16_t) dst}, -1, {}};
+				for (const auto& leg : f["legs"]){
+					const int src = leg.at("src_gpu").get<int>();
+					const nlohmann::json& sws = leg.at("switches");
+					if (!sws.is_array() || sws.empty()){
+						NS_LOG_UNCOND("Switch JSON: flows[" << fid << "]'s leg from GPU " << src << " lists no switches; a"
+							<< " merged stream can only meet another in a switch.");
+						return AlgoParseResult::INVALID_USE_ERROR;
+					}
+					std::vector<int> path;
+					for (const auto& sw : sws) path.push_back(sw.get<int>());
+					jf.legs.emplace_back((int16_t) src, path);
+				}
+				std::sort(jf.legs.begin(), jf.legs.end());
+				bool bad = dst < 0 || dst >= nGpus;
+				for (size_t i = 0; i < jf.legs.size(); ++i){
+					const int src = jf.legs[i].first;
+					bad |= src < 0 || src >= nGpus || src == dst || (i > 0 && src == jf.legs[i - 1].first);
+				}
+				if (bad){
+					NS_LOG_UNCOND("Switch JSON: flows[" << fid << "] (an in-switch reduction to GPU " << dst << ") must name a"
+						<< " receiver and distinct other contributors among the " << nGpus << " GPUs.");
+					return AlgoParseResult::INVALID_USE_ERROR;
+				}
+				flows[fid] = jf;
+				continue;
+			}
 			if (!f.contains("src_gpu") || !f.contains("branches") || !f["branches"].is_array() || f["branches"].empty()){
 				NS_LOG_UNCOND("Switch JSON: flows[" << fid << "] needs src_gpu and a non-empty branches list.");
 				return AlgoParseResult::INVALID_USE_ERROR;
@@ -1597,6 +1854,13 @@ namespace ns3
 			for (const auto& b : f["branches"]){
 				const int dst = b.at("dst_gpu").get<int>();
 				const nlohmann::json& sws = b.at("switches");
+				// A unicast whose route crosses no programmable switch (an NVLink-only pair: ncclize
+				// b560f5e lists every flow id it assigns) has nothing to program, and is kept only so
+				// the XML's flow id is known. A multicast branch always starts at its tree's root.
+				if (sws.is_array() && sws.empty() && f["branches"].size() == 1){
+					jf.dsts.push_back((int16_t) dst);
+					continue;
+				}
 				if (!sws.is_array() || sws.empty()){
 					NS_LOG_UNCOND("Switch JSON: flows[" << fid << "]'s branch to GPU " << dst << " lists no switches.");
 					return AlgoParseResult::INVALID_USE_ERROR;
@@ -1646,11 +1910,32 @@ namespace ns3
 				return AlgoParseResult::INVALID_USE_ERROR;
 			}
 		}
-		for (const auto& [fid, jf] : flows) if (!m_flowEndpoints.count(fid)) ++jsonOnly;
+		for (auto& [fid, tree] : m_reduceTrees){
+			auto it = flows.find(fid);
+			std::ostringstream xmlSide;
+			xmlSide << "GPU " << tree.dstGpu << " <- {" << setStr(tree.contributors) << "}";
+			if (it == flows.end()){
+				NS_LOG_UNCOND("Switch JSON: the XML reduces flow " << fid << " in the switches (" << xmlSide.str()
+					<< "), but " << file_path << " has no route for it.");
+				return AlgoParseResult::INVALID_USE_ERROR;
+			}
+			std::vector<int16_t> srcs;
+			for (const auto& leg : it->second.legs) srcs.push_back(leg.first);
+			if (!it->second.IsReduce() || it->second.dsts[0] != tree.dstGpu || srcs != tree.contributors){
+				NS_LOG_UNCOND("Switch JSON: flow " << fid << " is the in-switch reduction " << xmlSide.str() << " in the XML but "
+					<< (it->second.IsReduce() ? "GPU " + std::to_string(it->second.dsts[0]) + " <- {" + setStr(srcs) + "}"
+					                          : std::string("not a reduction (no \"legs\")"))
+					<< " in " << file_path << ". The two files are from different solves.");
+				return AlgoParseResult::INVALID_USE_ERROR;
+			}
+			tree.routed = true;
+		}
+		for (const auto& [fid, jf] : flows) if (!m_flowEndpoints.count(fid) && !m_reduceTrees.count(fid)) ++jsonOnly;
 
 		// ---- per-switch entries ----
 		std::map<uint32_t, std::map<int, std::vector<uint32_t>>> rules; // flow -> switch index -> ports
-		uint32_t nRules = 0, nReplicating = 0;
+		std::map<uint32_t, std::map<int, JsonReduce>> reduceRules;     // flow -> switch index -> merge
+		uint32_t nRules = 0, nReplicating = 0, nReducing = 0;
 		for (const auto& [switchIdStr, entries] : root["switches"].items()){
 			const int switchId = std::stoi(switchIdStr);
 			Ptr<Node> swNodeBase = GetSwitchNode(switchId);
@@ -1688,11 +1973,41 @@ namespace ns3
 				const bool replicate = ports.size() > 1;
 				// Format 2 has no "spread over parallel links" reading: several ports always means
 				// copies, which a one-receiver route cannot want.
+				if (replicate && fit->second.IsReduce()){
+					NS_LOG_UNCOND(where.str() << " is an in-switch reduction toward GPU " << fit->second.dsts[0] << " but lists "
+						<< ports.size() << " ports; a reduction's stream leaves every switch by one.");
+					return AlgoParseResult::INVALID_USE_ERROR;
+				}
 				if (replicate && fit->second.dsts.size() < 2){
 					NS_LOG_UNCOND(where.str() << " is a unicast (GPU " << fit->second.srcGpu << " -> GPU "
 						<< fit->second.dsts[0] << ") but lists " << ports.size() << " ports; in format 2 that "
 						<< "would replicate it.");
 					return AlgoParseResult::INVALID_USE_ERROR;
+				}
+				if (entry.contains("reduce")){
+					if (!fit->second.IsReduce()){
+						NS_LOG_UNCOND(where.str() << " has a \"reduce\" block, but the flow is not an in-switch reduction.");
+						return AlgoParseResult::INVALID_USE_ERROR;
+					}
+					const nlohmann::json& rb = entry["reduce"];
+					JsonReduce red{rb.at("expected").get<uint32_t>(), {}};
+					for (const auto& p : rb.at("in_ports")) red.inPorts.push_back(p.get<uint32_t>());
+					if (red.expected < 2 || red.inPorts.size() != red.expected
+						|| std::set<uint32_t>(red.inPorts.begin(), red.inPorts.end()).size() != red.inPorts.size()){
+						NS_LOG_UNCOND(where.str() << "'s reduce block expects " << red.expected << " stream(s) on "
+							<< red.inPorts.size() << " in_port(s); it must sum at least two, one per distinct in_port.");
+						return AlgoParseResult::INVALID_USE_ERROR;
+					}
+					for (uint32_t p : red.inPorts){
+						uint32_t nbr = 0;
+						if (!ResolvePortNeighbor(sw, p, nbr)){
+							NS_LOG_UNCOND(where.str() << "'s reduce block names in_port " << p << ", which is not a qbb port on this switch.");
+							return AlgoParseResult::INVALID_USE_ERROR;
+						}
+					}
+					reduceRules[fid][switchId] = red;
+					if (installSwitchRules) sw->AddFlowReduceRule(fid, red.inPorts, red.expected);
+					++nReducing;
 				}
 
 				const nlohmann::json* hops = nullptr;
@@ -1732,9 +2047,16 @@ namespace ns3
 		}
 
 		// ---- every tree, walked over the real wiring ----
-		int nTrees = 0;
-		std::map<size_t, int> fanout;
+		int nTrees = 0, nReduceTrees = 0;
+		std::map<size_t, int> fanout, fanin;
 		for (const auto& [fid, jf] : flows){
+			if (jf.IsReduce()){
+				AlgoParseResult res = CheckReduceTree(fid, jf, tecclToSwitchIdx, rules, reduceRules, pinNics);
+				if (res != AlgoParseResult::ALGO_PARSE_SUCCESS) return res;
+				++nReduceTrees;
+				++fanin[jf.legs.size()];
+				continue;
+			}
 			if (jf.dsts.size() < 2) continue;
 			AlgoParseResult res = CheckMulticastTree(fid, jf, tecclToSwitchIdx, rules);
 			if (res != AlgoParseResult::ALGO_PARSE_SUCCESS) return res;
@@ -1752,6 +2074,14 @@ namespace ns3
 			<< (nTrees ? " (" + fan.str() + " receivers)" : std::string()) << "; " << nRules << " forwarding rule(s), "
 			<< nReplicating << " replicating" << (installSwitchRules ? "" : " -- parsed but NOT installed (flow forwarding off)")
 			<< ". Every tree reaches exactly its receivers over the topology's wiring.");
+		if (nReduceTrees > 0){
+			std::ostringstream fin;
+			for (const auto& [n, k] : fanin) fin << (fin.tellp() > 0 ? ", " : "") << k << " of " << n;
+			NS_LOG_UNCOND("Switch JSON (format 2): " << nReduceTrees << " in-switch reduction tree(s) (" << fin.str()
+				<< " contributors), merged by " << nReducing << " reduce block(s)"
+				<< (installSwitchRules ? "" : " -- parsed but NOT installed (flow forwarding off)")
+				<< ". Every leg reaches its receiver, and every merge point sums exactly the streams that meet there.");
+		}
 		if (xmlOnly || jsonOnly){
 			NS_LOG_UNCOND("Switch JSON: WARNING -- " << xmlOnly << " flow id(s) sent in the XML have no route in the JSON"
 				<< " (those take ECMP), and " << jsonOnly << " route(s) in the JSON are never sent by the XML.");
@@ -1835,6 +2165,142 @@ namespace ns3
 			if (!visited.count(idx)){
 				NS_LOG_UNCOND("Switch JSON: WARNING -- multicast flow " << flowId << " has an entry on switch " << idx
 					<< " that its tree never reaches from the root; it is installed but unused.");
+			}
+		}
+		return AlgoParseResult::ALGO_PARSE_SUCCESS;
+	}
+
+	// An in-switch reduction's legs, followed port by port over the ns-3 wiring from each
+	// contributor's NIC to the receiver. Beyond reaching the receiver, what is checked is where the
+	// switches will merge: a switch at which n >= 2 of the tree's streams arrive (from n distinct
+	// predecessors -- the union of the legs is an in-tree, so that is the number of streams) must
+	// sum exactly n, on the ports those streams actually arrive on, and a switch where only one
+	// arrives must not wait for a second. The arrival port is the far end of the link the
+	// predecessor sends on, which on parallel links is exactly one of several ports facing it.
+	// Pins each contributor's NIC (its port facing its leg's first switch) as a unicast's is pinned.
+	AlgoParseResult AlgoTopology::CheckReduceTree(uint32_t flowId, const JsonFlow& flow,
+			const std::map<int, int>& tecclToSwitchIdx,
+			const std::map<uint32_t, std::map<int, std::vector<uint32_t>>>& rules,
+			const std::map<uint32_t, std::map<int, JsonReduce>>& reduceRules, bool pinNics){
+		const int dst = flow.dsts[0];
+		auto fail = [&](const std::string& why){
+			NS_LOG_UNCOND("Switch JSON: in-switch reduction flow " << flowId << " (to GPU " << dst << ") " << why);
+			return AlgoParseResult::INVALID_USE_ERROR;
+		};
+		auto treeIt = m_reduceTrees.find(flowId);
+		const int chan = (treeIt != m_reduceTrees.end()) ? treeIt->second.chan : -1;
+		auto flowRules = rules.find(flowId);
+		static const std::map<int, JsonReduce> noReduce;
+		auto rrIt = reduceRules.find(flowId);
+		const std::map<int, JsonReduce>& reduces = (rrIt == reduceRules.end()) ? noReduce : rrIt->second;
+
+		std::map<uint32_t, int> gpuOfNode, switchOfNode;
+		for (int i = 0; i < GetNGpuNodes(); ++i) gpuOfNode[GetGpuNode(i)->GetId()] = i;
+		for (int i = 0; i < GetNSwitchNodes(); ++i) switchOfNode[GetSwitchNode(i)->GetId()] = i;
+		// The far end of `node`'s port `ifIndex`: the neighbor's node id and its port.
+		auto farEnd = [](Ptr<Node> node, uint32_t ifIndex, uint32_t& nbrNode, uint32_t& nbrPort) -> bool {
+			if (ifIndex >= node->GetNDevices()) return false;
+			Ptr<NetDevice> dev = node->GetDevice(ifIndex);
+			Ptr<QbbChannel> channel = DynamicCast<QbbChannel>(dev->GetChannel());
+			if (!channel) return false;
+			Ptr<NetDevice> other = (channel->GetDevice(0) == dev) ? channel->GetDevice(1) : channel->GetDevice(0);
+			nbrNode = other->GetNode()->GetId();
+			nbrPort = other->GetIfIndex();
+			return true;
+		};
+
+		// switch index -> predecessor node id -> the port of the switch its stream arrives on
+		std::map<int, std::map<uint32_t, uint32_t>> arrivals;
+		for (const auto& [src, path] : flow.legs){
+			const std::string leg = "'s leg from GPU " + std::to_string(src);
+			auto rootIt = tecclToSwitchIdx.find(path[0]);
+			if (rootIt == tecclToSwitchIdx.end())
+				return fail(leg + " starts at TE-CCL node " + std::to_string(path[0]) + ", which switch_id_map does not list.");
+			int idx = rootIt->second;
+			Ptr<Node> srcNode = GetGpuNode(src);
+			std::map<uint32_t, std::vector<uint32_t>>& srcPorts = SwitchPortCache(srcNode);
+			auto facing = srcPorts.find(GetSwitchNode(idx)->GetId());
+			if (facing == srcPorts.end() || facing->second.empty())
+				return fail(leg + " starts at switch " + std::to_string(idx) + ", which GPU " + std::to_string(src) + " has no link to.");
+			// The NIC a unicast pin takes (ResolveScheduledNics: the first port facing the switch).
+			const uint32_t nic = facing->second.front();
+			uint32_t nbrNode = 0, arrivePort = 0;
+			farEnd(srcNode, nic, nbrNode, arrivePort);
+			uint32_t pred = srcNode->GetId();
+			std::set<int> seen;
+			while (true){
+				if (!seen.insert(idx).second)
+					return fail(leg + " passes switch " + std::to_string(idx) + " twice.");
+				auto [ait, fresh] = arrivals[idx].emplace(pred, arrivePort);
+				if (!fresh && ait->second != arrivePort)
+					return fail(leg + " reaches switch " + std::to_string(idx) + " from node " + std::to_string(pred)
+						+ " on port " + std::to_string(arrivePort) + ", where another leg arrives from it on port "
+						+ std::to_string(ait->second) + ".");
+				if (flowRules == rules.end() || !flowRules->second.count(idx))
+					return fail(leg + " reaches switch " + std::to_string(idx) + ", which has no entry for the flow and so"
+						+ " would not forward it along the tree.");
+				const uint32_t port = flowRules->second.at(idx).front();
+				Ptr<Node> swNode = GetSwitchNode(idx);
+				if (!farEnd(swNode, port, nbrNode, arrivePort))
+					return fail("uses port " + std::to_string(port) + " of switch " + std::to_string(idx) + ", which is not a qbb port.");
+				auto g = gpuOfNode.find(nbrNode);
+				if (g != gpuOfNode.end()){
+					if (g->second != dst)
+						return fail(leg + " is delivered to GPU " + std::to_string(g->second) + " by switch "
+							+ std::to_string(idx) + ", not to the receiver.");
+					break;
+				}
+				auto sIt = switchOfNode.find(nbrNode);
+				if (sIt == switchOfNode.end())
+					return fail(leg + " leaves switch " + std::to_string(idx) + " by port " + std::to_string(port)
+						+ " toward node " + std::to_string(nbrNode) + ", which is neither a GPU nor a programmable switch,"
+						+ " and so cannot merge or be told where the merged stream goes.");
+				pred = swNode->GetId();
+				idx = sIt->second;
+			}
+			if (pinNics && treeIt != m_reduceTrees.end()){
+				ConnectionKey key{(uint32_t) src, (int16_t) dst, chan, {}};
+				auto [it, inserted] = m_scheduledNic.emplace(key, nic);
+				if (!inserted && it->second != nic && m_scheduledNicConflicts.insert(key).second){
+					NS_LOG_WARN("Switch JSON: gpu " << src << " -> peer " << dst << " on channel " << chan << " has flows"
+						<< " entering the fabric on two different NICs (ifIndex " << it->second << " and " << nic << ").");
+				}
+			}
+		}
+
+		for (const auto& [idx, preds] : arrivals){
+			auto red = reduces.find(idx);
+			if (preds.size() < 2){
+				if (red != reduces.end())
+					return fail("has a reduce block on switch " + std::to_string(idx) + ", where only one of its streams"
+						+ " arrives: the switch would wait forever for a second.");
+				continue;
+			}
+			if (red == reduces.end())
+				return fail("has " + std::to_string(preds.size()) + " streams meeting at switch " + std::to_string(idx)
+					+ ", which has no reduce block to sum them (each would continue on its own).");
+			std::set<uint32_t> want(red->second.inPorts.begin(), red->second.inPorts.end()), got;
+			for (const auto& [pred, port] : preds) got.insert(port);
+			if (red->second.expected != preds.size() || got != want){
+				std::ostringstream o;
+				o << "merges at switch " << idx << " the " << preds.size() << " streams arriving on ports {";
+				bool first = true;
+				for (uint32_t p : got){ o << (first ? "" : ",") << p; first = false; }
+				o << "}, but its reduce block expects " << red->second.expected << " on in_ports {";
+				first = true;
+				for (uint32_t p : want){ o << (first ? "" : ",") << p; first = false; }
+				o << "}. Check that the generator numbers ports by ns-3 device index.";
+				return fail(o.str());
+			}
+		}
+		for (const auto& [idx, red] : reduces){
+			if (!arrivals.count(idx))
+				return fail("has a reduce block on switch " + std::to_string(idx) + ", which none of its legs crosses.");
+		}
+		for (const auto& [idx, ports] : flowRules->second){
+			if (!arrivals.count(idx)){
+				NS_LOG_UNCOND("Switch JSON: WARNING -- in-switch reduction flow " << flowId << " has an entry on switch " << idx
+					<< " that none of its legs crosses; it is installed but unused.");
 			}
 		}
 		return AlgoParseResult::ALGO_PARSE_SUCCESS;

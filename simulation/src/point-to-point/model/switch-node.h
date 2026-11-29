@@ -1,6 +1,8 @@
 #ifndef SWITCH_NODE_H
 #define SWITCH_NODE_H
 
+#include <functional>
+#include <map>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -29,6 +31,29 @@ class SwitchNode : public Node{
 	// Flow ids whose rule means "copy to EVERY port in the list" (a switch-multicast branch
 	// point, from a format-2 switch JSON) rather than "pick one of these parallel ports".
 	std::unordered_set<uint32_t> m_replicateFlows;
+	// In-switch reduction (a format-2 switch JSON's "reduce" block): this switch sums `expected`
+	// streams of the flow, one arriving on each of `inPorts`, packet by packet, and forwards the
+	// sum by the flow's ordinary rule. Packets of the streams are paired by sequence number: every
+	// contributor's connection carries only the tree's bytes, cut into the same packets, so packet
+	// k of each starts at the same byte offset.
+	struct ReduceRule {
+		uint32_t expected;
+		std::vector<uint32_t> inPorts;
+	};
+	std::unordered_map<uint32_t, ReduceRule> m_reduceRules;
+	// A partly summed packet: the parts that have arrived for one (flow id, sequence number).
+	// Held in the switch's aggregation memory, outside the MMU: a contributor runs at most a window
+	// ahead of the slowest one, since every ack it gets is for the merged stream.
+	struct ReduceSlot {
+		std::vector<uint8_t> bytes;       // the first part's packet, payload summed with later parts'
+		std::vector<uint32_t> portsSeen;  // ingress ports that delivered a part
+		uint32_t lastInDev = 0;
+		uint32_t payloadOffset = 0;
+		bool ackReq = false;              // any part's AckReq: every contributor needs that ack
+		uint8_t ecn = 0;
+	};
+	std::map<std::pair<uint32_t, uint64_t>, ReduceSlot> m_reduceSlots;
+	uint64_t m_reduceSlotBytes = 0;
 	// Debug: drop one copy of one multicast packet (see ReplicateToPorts). NO_FLOW_ID = off.
 	uint32_t m_debugDropMcastFlowId;
 	uint64_t m_debugDropMcastSeq;
@@ -61,6 +86,9 @@ private:
 	int GetOutDev(Ptr<const Packet>, CustomHeader &ch);
 	void SendToDev(Ptr<Packet>p, CustomHeader &ch);
 	void ReplicateToPorts(Ptr<Packet> p, CustomHeader &ch, const std::vector<uint32_t>& ports);
+	// One part of an in-switch reduction: false while the slot still waits for parts (the packet
+	// is absorbed), true with `p` replaced by the summed packet when this part completes it.
+	bool AbsorbReducePart(Ptr<Packet>& p, CustomHeader &ch, const ReduceRule& rule);
 	void EnqueueOut(Ptr<Packet> p, CustomHeader &ch, int idx);
 	static uint32_t EcmpHash(const uint8_t* key, size_t len, uint32_t seed);
 	uint32_t FlowHash(const CustomHeader &ch) const; // 5-tuple hash shared by ECMP and flow forwarding
@@ -77,6 +105,24 @@ public:
 	// replicate=false: `ports` are parallel links toward one next hop, one picked per flow.
 	// replicate=true: a multicast branch point, the packet goes out every port.
 	void AddFlowForwardingRule(uint32_t flowId, const std::vector<uint32_t>& ports, bool replicate = false);
+	// An in-switch reduction point for `flowId` (see ReduceRule). Needs the flow's forwarding rule too.
+	void AddFlowReduceRule(uint32_t flowId, const std::vector<uint32_t>& inPorts, uint32_t expected);
+	// Whether any switch holds a reduce rule for `flowId`: the receiving GPU checks it at start, since
+	// without one every contributor's stream would reach it separately.
+	static bool IsReducedFlow(uint32_t flowId);
+	// Adds `bytes` bytes of elements at src into dst, in the collective's data type. Set by the
+	// application when it checks data; unset, payloads are not summed (they carry no data then).
+	static std::function<void(uint8_t* dst, const uint8_t* src, uint32_t bytes)> s_reduceAdd;
+	struct ReduceStats {
+		uint64_t merged = 0;        // summed packets forwarded
+		uint64_t partsAbsorbed = 0; // parts held until their slot completed
+		uint64_t peakSlots = 0;     // most partly summed packets held by one switch at once
+		uint64_t peakSlotBytes = 0; // ...and their bytes
+	};
+	static ReduceStats s_reduceStats;
+	// One line summarizing every switch's reductions, and any slot still waiting (a bug: a stream
+	// that never sent its part). Prints nothing when no switch reduces.
+	static void PrintReduceStats(std::ostream& os);
 	uint64_t GetFlowRuleHits() const { return m_flowRuleHits; }
 	uint64_t GetFlowRuleMisses() const { return m_flowRuleMisses; }
 	bool SwitchReceiveFromDevice(Ptr<NetDevice> device, Ptr<Packet> packet, CustomHeader &ch);

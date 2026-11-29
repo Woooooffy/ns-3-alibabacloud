@@ -294,6 +294,12 @@ public:
 	bool m_noAck = false;
 	bool m_ackFromSelf = false;
 	bool m_gapReported = false;
+	// Receiving end of an in-switch reduction: the rx qps of the tree's OTHER contributors. The
+	// switches deliver one summed packet per sequence number, on whichever contributor's
+	// connection completed it, so every packet stands for the same bytes of each contributor's
+	// stream: RdmaHw::ReceiveUdp advances each of these alongside this qp and acks each sender.
+	// Set by RdmaHw::MergeRxQps; rx qps live as long as RdmaHw, so plain pointers.
+	std::vector<RdmaRxQueuePair*> m_mergedWith;
 
 	static TypeId GetTypeId (void);
 	RdmaRxQueuePair();

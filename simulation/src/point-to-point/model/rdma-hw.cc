@@ -592,6 +592,26 @@ int RdmaHw::ReceiveUdp(Ptr<Packet> p, CustomHeader &ch){
 	rxQp->m_ecn_source.total++;
 
 	int x = ReceiverCheckSeq(ch.udp.seq, rxQp, payload_size, ch.udp.ackReq != 0);
+	if (!rxQp->m_mergedWith.empty()){
+		// An in-switch reduction's summed packet: the same bytes of every contributor's stream, so
+		// each contributor's rx qp takes it in step. Nothing can resend one part of a merged packet,
+		// so a gap or duplicate is fatal rather than NAKed.
+		if (x != 1 && x != 5){
+			NS_FATAL_ERROR("RdmaHw on node " << m_node->GetId() << ": in-switch reduced stream from "
+				<< Ipv4Address(ch.sip) << " sport " << ch.udp.sport << " delivered seq " << ch.udp.seq << " where seq "
+				<< rxQp->ReceiverNextExpectedSeq << " was " << (x == 3 ? "already received" : "expected")
+				<< ". In-switch reduction assumes a lossless fabric.");
+		}
+		for (RdmaRxQueuePair* m : rxQp->m_mergedWith){
+			const int y = ReceiverCheckSeq(ch.udp.seq, m, payload_size, ch.udp.ackReq != 0);
+			if (y != x){
+				NS_FATAL_ERROR("RdmaHw on node " << m_node->GetId() << ": the contributors of an in-switch reduction are out"
+					<< " of step: seq " << ch.udp.seq << " arrived on the connection from " << Ipv4Address(ch.sip)
+					<< ", but the one from " << Ipv4Address(m->dip) << " sport " << m->dport << " expected seq "
+					<< m->ReceiverNextExpectedSeq << ".");
+			}
+		}
+	}
 
 	// rx-flow completion: fire per-packet copy callback and count down bytes. Registered
 	// directly on this rx qp (eagerly, at connection setup -- see
@@ -609,11 +629,23 @@ int RdmaHw::ReceiveUdp(Ptr<Packet> p, CustomHeader &ch){
 	}
 
 	if (x == 1 || x == 2){ //generate ACK or NACK
+		SendRxAck(rxQp, x, ch, ecnbits, ch.sip, ch.udp.sport);
+		// An in-switch reduction acks every contributor: each one's window, message slots and
+		// completions advance on its own connection's acks.
+		for (RdmaRxQueuePair* m : rxQp->m_mergedWith) SendRxAck(m, x, ch, ecnbits, m->dip, m->dport);
+	}
+	return 0;
+}
+
+// The ACK or NACK (x = ReceiverCheckSeq's 1 or 2) of a data packet `ch` that rxQp took, to the
+// sender at `senderIp` whose connection's source port is `senderSport`.
+void RdmaHw::SendRxAck(Ptr<RdmaRxQueuePair> rxQp, int x, CustomHeader &ch, uint8_t ecnbits, uint32_t senderIp, uint16_t senderSport){
+	{
 		qbbHeader seqh;
 		seqh.SetSeq(rxQp->ReceiverNextExpectedSeq);
 		seqh.SetPG(ch.udp.pg);
 		seqh.SetSport(ch.udp.dport);
-		seqh.SetDport(ch.udp.sport);
+		seqh.SetDport(senderSport);
 		seqh.SetIntHeader(ch.udp.ih);
 		if (ecnbits)
 			seqh.SetCnp();
@@ -622,7 +654,7 @@ int RdmaHw::ReceiveUdp(Ptr<Packet> p, CustomHeader &ch){
 		newp->AddHeader(seqh);
 
 		Ipv4Header head;	// Prepare IPv4 header
-		head.SetDestination(Ipv4Address(ch.sip));
+		head.SetDestination(Ipv4Address(senderIp));
 		// A multicast stream's packets all carry one receiver's address, so echoing ch.dip would
 		// make every receiver's ack look like that one's; the sender aggregates by source.
 		head.SetSource(Ipv4Address(rxQp->m_ackFromSelf ? rxQp->sip : ch.dip));
@@ -635,10 +667,11 @@ int RdmaHw::ReceiveUdp(Ptr<Packet> p, CustomHeader &ch){
 
 		newp->AddHeader(head);
 		AddHeader(newp, 0x800);	// Attach PPP header
-		uint32_t sip = ch.sip;
+		uint32_t sip = senderIp;
 		uint32_t sid = (sip >> 8) & 0xffff;
 		uint32_t dip = ch.dip;
 		uint32_t did = (dip >> 8) & 0xffff;
+		(void) sid;
 		// send
 		uint32_t nic_idx = GetNicIdxOfRxQp(rxQp);
 		m_nic[nic_idx].dev->RdmaEnqueueHighPrioQ(newp);
@@ -646,7 +679,14 @@ int RdmaHw::ReceiveUdp(Ptr<Packet> p, CustomHeader &ch){
 		if(did == m_node->GetId() && m_node->GetNodeType() == 2 && ch.m_tos == 4) m_nic[nic_idx].dev->SwitchAsHostSend();
 		else m_nic[nic_idx].dev->TriggerTransmit();
 	}
-	return 0;
+}
+
+void RdmaHw::MergeRxQps(const std::vector<Ptr<RdmaRxQueuePair>>& members){
+	for (const Ptr<RdmaRxQueuePair>& q : members){
+		q->m_mergedWith.clear();
+		for (const Ptr<RdmaRxQueuePair>& o : members)
+			if (o != q) q->m_mergedWith.push_back(PeekPointer(o));
+	}
 }
 
 int RdmaHw::ReceiveCnp(Ptr<Packet> p, CustomHeader &ch){

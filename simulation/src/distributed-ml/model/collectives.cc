@@ -1,4 +1,5 @@
 #include "collectives.h"
+#include "ns3/switch-node.h"
 
 #include <sstream>
 #include <iomanip>
@@ -78,6 +79,32 @@ namespace ns3 {
 		m_flowIds = table;
 	}
 	#endif
+
+	void MscclChannel::AddMergedRecv(const std::vector<int16_t>& contributors){
+		const int16_t key = contributors.front();
+		for (int16_t c : contributors){
+			auto [it, fresh] = m_mergedFifoKey.emplace(c, key);
+			if (!fresh && it->second != key){
+				NS_FATAL_ERROR("Node " << m_app->GetNode()->GetId() << " chan " << (int)m_id << ": GPU " << c
+					<< " contributes to two different in-switch reductions received on this channel, so their streams"
+					<< " would share its connection.");
+			}
+		}
+		m_mergedGroups[key] = contributors;
+	}
+
+	void MscclChannel::RegisterMergedRxQp(int16_t contributor, Ptr<RdmaRxQueuePair> rxQp){
+		const int16_t key = m_mergedFifoKey.at(contributor);
+		std::map<int16_t, Ptr<RdmaRxQueuePair>>& got = m_mergedRxQps[key];
+		got[contributor] = rxQp;
+		const std::vector<int16_t>& members = m_mergedGroups.at(key);
+		if (got.size() < members.size()) return;
+		std::vector<Ptr<RdmaRxQueuePair>> qps;
+		for (int16_t c : members) qps.push_back(got.at(c));
+		m_app->GetRdmaDriver()->m_rdma->MergeRxQps(qps);
+		NS_LOG_INFO("Node " << m_app->GetNode()->GetId() << " chan " << (int)m_id << ": in-switch reduction of "
+			<< members.size() << " contributors (FIFO of " << key << ") receives in step");
+	}
 
 	void MscclChannel::ConnectSendPeer(int peerId){
 		Ptr<Socket> sock = Socket::CreateSocket(m_app->GetNode(), m_socketType);
@@ -219,6 +246,10 @@ namespace ns3 {
 	// sender is used or needed. Stages bytes in m_unclaimedBytes if no matching
 	// Recv()/RecvRedCp() has been posted yet.
 	void MscclChannel::OnBytesArrivedFromPeer(int16_t peer, uint8_t lane, const uint8_t* payload, uint32_t fragSize){
+		if (!m_mergedFifoKey.empty()){
+			auto merged = m_mergedFifoKey.find(peer);
+			if (merged != m_mergedFifoKey.end()) peer = merged->second;
+		}
 		auto laneKey = std::make_pair(peer, lane);
 		auto& pendingQ = m_pendingRecvQueue[laneKey];
 		if (!pendingQ.empty()){
@@ -554,6 +585,9 @@ namespace ns3 {
 			rxQp->m_perPktFn = [peerChan, myId, lane](const uint8_t* payload, uint32_t sz, uint64_t /*seqOffset*/){
 				peerChan->OnBytesArrivedFromPeer(myId, lane, payload, sz);
 			};
+			// A contributor to an in-switch reduction the peer receives on this channel: its rx qp
+			// joins the tree's other contributors' (the peer checks a merge has one lane).
+			if (peerChan->IsMergedContributor(myId)) peerChan->RegisterMergedRxQp(myId, rxQp);
 			// Set from the sending side, alongside m_perPktFn and for the same reason: the
 			// receiver cannot tell from the wire whether these packets carry a MscclFlowIdHeader
 			// (there is no in-band marker), and it needs to know to size the payload correctly.
@@ -734,6 +768,18 @@ namespace ns3 {
 	// to the sender's channel.
 	void MscclChannel::ConsumedFromPeer(int16_t peer, uint8_t lane, uint32_t bytes){
 		if (bytes == 0 || m_app->GetSendCredits() == 0 || peer < 0) return;
+		if (!m_mergedGroups.empty()){
+			// A merged FIFO's op consumed one op of every contributor's connection.
+			auto group = m_mergedGroups.find(peer);
+			if (group != m_mergedGroups.end()){
+				for (int16_t c : group->second){
+					auto it = m_creditQpToSender.find(std::make_pair(c, lane));
+					if (it == m_creditQpToSender.end()) continue;
+					Simulator::Schedule(m_app->GetCreditPostDelay(), &MscclChannel::PostCredit, this, it->second);
+				}
+				return;
+			}
+		}
 		if (!m_app->IsRdmaPeer(peer)){
 			Ptr<CollectivesApplication> peerApp =
 				DynamicCast<CollectivesApplication>(NodeList::GetNode(static_cast<uint32_t>(peer))->GetApplication(0));
@@ -1655,7 +1701,9 @@ namespace ns3 {
 		// Signed: a multicast threadblock's sendpeer is MSCCL_PEER_MULTICAST (-2), which a
 		// uint16_t would turn into 65534 and route down the socket path.
 		int16_t sendPeer = tb->sendpeer;
-		uint16_t recvPeer = tb->recvpeer;
+		// An in-switch reduction receives on the FIFO filed under its lowest contributor (see
+		// MscclChannel::m_mergedFifoKey).
+		uint16_t recvPeer = tb->nRecvPeers > 1 ? tb->recvPeers[0] : tb->recvpeer;
 		const uint32_t iter = m_TBStates[bid].iter;
 		const uint32_t gridByteOff = GridByteOffsetForIter(iter);
 		uint16_t srcbuf = tran->srcbuffer;
@@ -2165,6 +2213,59 @@ namespace ns3 {
 				}
 			}
 		}
+		// In-switch reductions (recv="c1,c2,..."): the switches must hold the trees, sum in this run's
+		// data type, and see every contributor's stream cut into the same packets on one lane.
+		{
+			int16_t mergeBid = -1;
+			for (int16_t bid = 0; bid < m_algo->nBlocks; ++bid){
+				const mscclThreadBlock* tb = &m_algo->mscclTBs[bid];
+				if (tb->nRecvPeers < 2) continue;
+				if (mergeBid < 0) mergeBid = bid;
+				const std::string where = "Node " + std::to_string(GetNode()->GetId()) + " TB " + std::to_string(bid)
+					+ " receives an in-switch reduction, ";
+				for (int16_t i = 0; i < tb->nRecvPeers; ++i){
+					if (!IsRdmaPeer(tb->recvPeers[i]))
+						NS_FATAL_ERROR(where << "but contributor " << tb->recvPeers[i] << " is not an RDMA fabric peer, so no switch can merge its stream.");
+				}
+				for (uint16_t sid = 0; sid < tb->nsteps; ++sid){
+					const mscclTransfer& t = tb->transfers[sid];
+					if (t.type != MSCCL_RECV && t.type != MSCCL_RECV_REDUCE_COPY) continue;
+					if (!SwitchNode::IsReducedFlow(t.mscclFlowId)){
+						NS_FATAL_ERROR(where << "but no switch reduces its flow " << t.mscclFlowId << ": load the schedule's"
+							<< " format-2 switch JSON with flow forwarding on (--flowId=1). Without it every contributor's"
+							<< " stream would reach this GPU separately.");
+					}
+				}
+			}
+			if (mergeBid >= 0){
+				const std::string where = "Node " + std::to_string(GetNode()->GetId()) + " TB "
+					+ std::to_string(mergeBid) + " receives an in-switch reduction, ";
+				if (!m_networkFlowIds){
+					NS_FATAL_ERROR(where << "which needs NetworkFlowIds (--flowId=1): the flow id is what the switches sum on.");
+				}
+				if (m_nicSelection != NIC_SCHEDULED){
+					NS_FATAL_ERROR(where << "which needs NicSelection=SCHEDULED (--nicSel=schedule): every contributor's stream"
+						<< " must enter at its leg's first switch, on one lane, so the switches can pair its packets with the others'.");
+				}
+				Ptr<RdmaHw> rdma = GetRdmaDriver()->m_rdma;
+				if (rdma->m_ack_interval != 0 && rdma->m_cc_mode != 12){
+					// Each contributor's rate would be driven by acks and INT for the merged packets,
+					// which carry one contributor's path; no mode was written for that.
+					NS_FATAL_ERROR(where << "under congestion-control mode " << rdma->m_cc_mode
+						<< "; only CcMode 12 (no congestion control) is supported for in-switch reduction.");
+				}
+				if (rdma->m_mtu % DataType::GetSizeBytes(m_dataType) != 0){
+					NS_FATAL_ERROR(where << "but the RDMA MTU (" << rdma->m_mtu << " bytes) is not a whole number of "
+						<< DataType::GetSizeBytes(m_dataType) << "-byte elements, so a switch would sum split elements.");
+				}
+				if (m_correctnessCheck && !SwitchNode::s_reduceAdd){
+					const DataType::Type dtype = m_dataType;
+					SwitchNode::s_reduceAdd = [dtype](uint8_t* dst, const uint8_t* src, uint32_t bytes){
+						ReduceAdd(dst, src, bytes, dtype);
+					};
+				}
+			}
+		}
 		DerivePipelining();
 		// rcs forwards over RDMA only: the socket path completes a send per message from
 		// SendCallback, which would race the fused op's receive-side completion. Every peer is RDMA
@@ -2260,6 +2361,13 @@ namespace ns3 {
 			for (int r = 0; r < chanInfo->nRecvPeers; ++r){
 				int16_t peer = chanInfo->recvPeerInfo[r].peer;
 				if (!IsRdmaPeer(peer)) chan->SetupRecvPeer(peer);
+			}
+			// Before any SetupRdmaPeers runs (those are ScheduleNow'd below, on every node), so a
+			// contributor's connection setup finds this channel's merged FIFOs in place.
+			for (int16_t bid = 0; bid < m_algo->nBlocks; ++bid){
+				const mscclThreadBlock* tb = &m_algo->mscclTBs[bid];
+				if (tb->channelId == i && tb->nRecvPeers > 1)
+					chan->AddMergedRecv(std::vector<int16_t>(tb->recvPeers, tb->recvPeers + tb->nRecvPeers));
 			}
 			for (int s = 0; s < chanInfo->nSendPeers; ++s){
 				int16_t peer = chanInfo->sendPeerInfo[s].peer;

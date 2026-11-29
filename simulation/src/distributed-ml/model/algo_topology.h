@@ -116,9 +116,26 @@ namespace ns3
 		// One route of a format-2 switch JSON's "flows" section: the sender and the receiver
 		// set, plus the raw TE-CCL id of the switch every branch starts at (the tree's root).
 		struct JsonFlow {
-			int srcGpu;
+			int srcGpu;                 // -1 for an in-switch reduction, which has one per leg
 			std::vector<int16_t> dsts;  // ascending
 			int rootTecclId;
+			// An in-switch reduction (format 2's {"dst_gpu", "legs": [...]}): each contributor's
+			// path of TE-CCL switch ids to dsts[0], ascending by contributor.
+			std::vector<std::pair<int16_t, std::vector<int>>> legs;
+			bool IsReduce() const { return !legs.empty(); }
+		};
+		// A switch's "reduce" block: sum `expected` streams of the flow arriving on `inPorts`.
+		struct JsonReduce {
+			uint32_t expected;
+			std::vector<uint32_t> inPorts;
+		};
+		// An in-switch reduction as the XML states it: the merged receive's GPU, its contributors
+		// (ascending) and channel. Keyed by the tree's flow id.
+		struct ReduceTreeUse {
+			int dstGpu;
+			std::vector<int16_t> contributors;
+			int chan;
+			bool routed = false;        // the switch JSON holds the tree
 		};
 
 		NodeContainer m_gpuNodes;
@@ -140,6 +157,9 @@ namespace ns3
 		int m_nSendSteps = 0;                // send-bearing steps seen, the summary's denominator
 		int m_nMulticastBlocks = 0;          // threadblocks whose `send` lists >= 2 receivers
 		int m_nMulticastSendSteps = 0;       // send-bearing steps in those threadblocks
+		int m_nMergeBlocks = 0;              // threadblocks whose `recv` lists >= 2 contributors
+		int m_nMergeRecvSteps = 0;           // receive steps in those threadblocks
+		std::map<uint32_t, ReduceTreeUse> m_reduceTrees; // flow id -> in-switch reduction
 		int m_nInputChunks = 0;              // per-GPU input chunk count (i_chunks); tester n_chunks
 		int m_nScratchChunks = 0;            // max per-GPU scratch chunk count (s_chunks) over active GPUs
 		int m_nChunksPerLoop = 0;            // nchunksperloop from the <algo> root
@@ -184,6 +204,10 @@ namespace ns3
 		AlgoParseResult CheckMulticastTree(uint32_t flowId, const JsonFlow& flow,
 			const std::map<int, int>& tecclToSwitchIdx,
 			const std::map<uint32_t, std::map<int, std::vector<uint32_t>>>& rules);
+		AlgoParseResult CheckReduceTree(uint32_t flowId, const JsonFlow& flow,
+			const std::map<int, int>& tecclToSwitchIdx,
+			const std::map<uint32_t, std::map<int, std::vector<uint32_t>>>& rules,
+			const std::map<uint32_t, std::map<int, JsonReduce>>& reduceRules, bool pinNics);
 		// If `sw` is the ingress hop of `flowId` (i.e. it neighbors that flow's sending GPU),
 		// record the GPU-side NIC facing it as that connection's scheduled egress NIC.
 		void ResolveScheduledNics(Ptr<SwitchNode> sw, uint32_t flowId);

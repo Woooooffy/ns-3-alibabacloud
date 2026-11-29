@@ -15,10 +15,19 @@
 #include "ns3/simulator.h"
 #include "ns3/core-module.h"
 #include <cmath>
+#include <algorithm>
+#include <ostream>
 
 namespace ns3 {
 NS_LOG_COMPONENT_DEFINE("SwitchNode");
 NS_OBJECT_ENSURE_REGISTERED(SwitchNode);
+
+std::function<void(uint8_t*, const uint8_t*, uint32_t)> SwitchNode::s_reduceAdd;
+SwitchNode::ReduceStats SwitchNode::s_reduceStats;
+// Every switch holding a reduce rule, and every flow some switch reduces, for IsReducedFlow and
+// PrintReduceStats. Switches live for the whole run, so plain pointers are safe.
+static std::vector<SwitchNode*> g_reducingSwitches;
+static std::unordered_set<uint32_t> g_reducedFlows;
 
 TypeId SwitchNode::GetTypeId (void)
 {
@@ -144,6 +153,12 @@ void SwitchNode::CheckAndSendResume(uint32_t inDev, uint32_t qIndex){
 void SwitchNode::SendToDev(Ptr<Packet>p, CustomHeader &ch){
 	int idx = -1;
 	if (m_customFlowForwarding && ch.l3Prot == 0x11 && ch.udp.mscclFlowId != MscclFlowIdHeader::NO_FLOW_ID){ // UDP data packet: try custom flow match before falling back to ECMP
+		// A merge point of an in-switch reduction holds each part until the last one arrives, then
+		// forwards their sum by the flow's ordinary rule below.
+		if (!m_reduceRules.empty()){
+			auto red = m_reduceRules.find(ch.udp.mscclFlowId);
+			if (red != m_reduceRules.end() && !AbsorbReducePart(p, ch, red->second)) return;
+		}
 		auto search = m_flowForwardingTable.find(ch.udp.mscclFlowId);
 		if (search == m_flowForwardingTable.end() || search->second.empty()){
 			++m_flowRuleMisses;
@@ -190,6 +205,81 @@ void SwitchNode::SendToDev(Ptr<Packet>p, CustomHeader &ch){
 		}
 		return; // Drop
 	}
+}
+
+// See ReduceRule. Every check here is fatal: the sender side has no way to resend one part of a
+// merged packet (a retransmission would reach the slot as a duplicate), so a misaligned or repeated
+// part means the run's data and timing are both wrong from this packet on.
+bool SwitchNode::AbsorbReducePart(Ptr<Packet>& p, CustomHeader &ch, const ReduceRule& rule){
+	FlowIdTag t;
+	p->PeekPacketTag(t);
+	const uint32_t inDev = t.GetFlowId();
+	const uint32_t fid = ch.udp.mscclFlowId;
+	const uint64_t seq = ch.udp.seq;
+	if (std::find(rule.inPorts.begin(), rule.inPorts.end(), inDev) == rule.inPorts.end()){
+		NS_FATAL_ERROR("Switch " << m_id << ": a packet of in-switch reduction flow " << fid << " (seq " << seq
+			<< ") arrived on port " << inDev << ", which is not one of the ports its reduce block sums.");
+	}
+	const uint32_t size = p->GetSize();
+	const uint32_t hdr = ch.GetSerializedSize();
+	const auto key = std::make_pair(fid, seq);
+	auto it = m_reduceSlots.find(key);
+	if (it == m_reduceSlots.end()){
+		ReduceSlot& slot = m_reduceSlots[key];
+		slot.bytes.resize(size);
+		p->CopyData(slot.bytes.data(), size);
+		slot.portsSeen.push_back(inDev);
+		slot.lastInDev = inDev;
+		slot.payloadOffset = hdr;
+		slot.ackReq = ch.udp.ackReq;
+		slot.ecn = ch.GetIpv4EcnBits();
+		m_reduceSlotBytes += size;
+		++s_reduceStats.partsAbsorbed;
+		s_reduceStats.peakSlots = std::max<uint64_t>(s_reduceStats.peakSlots, m_reduceSlots.size());
+		s_reduceStats.peakSlotBytes = std::max<uint64_t>(s_reduceStats.peakSlotBytes, m_reduceSlotBytes);
+		return false;
+	}
+	ReduceSlot& slot = it->second;
+	if (std::find(slot.portsSeen.begin(), slot.portsSeen.end(), inDev) != slot.portsSeen.end()){
+		NS_FATAL_ERROR("Switch " << m_id << ": a second packet of in-switch reduction flow " << fid << " with seq " << seq
+			<< " arrived on port " << inDev << " before the merge completed: a retransmission, or a contributor whose"
+			<< " stream is not cut like the others'. In-switch reduction assumes a lossless fabric.");
+	}
+	if (size != slot.bytes.size() || hdr != slot.payloadOffset){
+		NS_FATAL_ERROR("Switch " << m_id << ": in-switch reduction flow " << fid << " seq " << seq << " has a " << size
+			<< "-byte part on port " << inDev << " and a " << slot.bytes.size() << "-byte one on port " << slot.portsSeen[0]
+			<< ": the contributors' streams are not cut into the same packets.");
+	}
+	if (s_reduceAdd && size > hdr){
+		std::vector<uint8_t> part(size);
+		p->CopyData(part.data(), size);
+		s_reduceAdd(slot.bytes.data() + hdr, part.data() + hdr, size - hdr);
+	}
+	slot.portsSeen.push_back(inDev);
+	slot.lastInDev = inDev;
+	slot.ackReq |= ch.udp.ackReq;
+	slot.ecn |= ch.GetIpv4EcnBits();
+	if (slot.portsSeen.size() < rule.expected){
+		++s_reduceStats.partsAbsorbed;
+		return false;
+	}
+	// The sum leaves as the completing part's packet: its headers, the summed payload, and the
+	// OR of every part's AckReq (a contributor that asked for an ack because its window is about
+	// to fill must get one, or it stalls with its next part missing from every later slot) and
+	// ECN bits. Both edits are in place, at the offsets CustomHeader serializes them to:
+	// [ppp][ipv4 (tos at +1)] ... [udp 8][seq 8][pg|AckReq 2][INT][flow id 4].
+	const uint32_t ipOff = PppHeader::GetStaticSize();
+	const uint32_t pgOff = hdr - sizeof(uint32_t) - IntHeader::GetStaticSize() - sizeof(uint16_t);
+	if (slot.ackReq) slot.bytes[pgOff] |= 0x80;
+	slot.bytes[ipOff + 1] |= (slot.ecn & 0x3);
+	Ptr<Packet> merged = Create<Packet>(slot.bytes.data(), size);
+	merged->AddPacketTag(FlowIdTag(slot.lastInDev));
+	ch.udp.ackReq = slot.ackReq;
+	m_reduceSlotBytes -= size;
+	m_reduceSlots.erase(it);
+	++s_reduceStats.merged;
+	p = merged;
+	return true;
 }
 
 // One copy of a multicast packet per port of its replicate rule. The copies are taken before `p`
@@ -304,6 +394,44 @@ void SwitchNode::AddFlowForwardingRule(uint32_t flowId, const std::vector<uint32
 	m_flowForwardingTable[flowId] = ports;
 	if (replicate) m_replicateFlows.insert(flowId);
 	else m_replicateFlows.erase(flowId);
+}
+
+void SwitchNode::AddFlowReduceRule(uint32_t flowId, const std::vector<uint32_t>& inPorts, uint32_t expected){
+	NS_ABORT_MSG_IF(expected < 2 || inPorts.size() != expected,
+		"Switch " << m_id << ": a reduce rule for flow " << flowId << " must sum >= 2 streams, one per in-port.");
+	m_reduceRules[flowId] = ReduceRule{expected, inPorts};
+	if (std::find(g_reducingSwitches.begin(), g_reducingSwitches.end(), this) == g_reducingSwitches.end())
+		g_reducingSwitches.push_back(this);
+	g_reducedFlows.insert(flowId);
+}
+
+bool SwitchNode::IsReducedFlow(uint32_t flowId){
+	return g_reducedFlows.count(flowId) > 0;
+}
+
+void SwitchNode::PrintReduceStats(std::ostream& os){
+	if (g_reducingSwitches.empty()) return;
+	uint64_t waiting = 0;
+	const SwitchNode* firstSw = nullptr;
+	std::pair<uint32_t, uint64_t> firstKey{0, 0};
+	size_t firstParts = 0;
+	for (const SwitchNode* sw : g_reducingSwitches){
+		waiting += sw->m_reduceSlots.size();
+		if (!firstSw && !sw->m_reduceSlots.empty()){
+			firstSw = sw;
+			firstKey = sw->m_reduceSlots.begin()->first;
+			firstParts = sw->m_reduceSlots.begin()->second.portsSeen.size();
+		}
+	}
+	os << "In-switch reduction: " << g_reducedFlows.size() << " flow(s) on " << g_reducingSwitches.size()
+	   << " switch(es); " << s_reduceStats.merged << " summed packet(s) forwarded, " << s_reduceStats.partsAbsorbed
+	   << " part(s) held until their packet completed; at most " << s_reduceStats.peakSlots
+	   << " partly summed packet(s) (" << s_reduceStats.peakSlotBytes << " bytes) held by one switch.";
+	if (waiting > 0){
+		os << " BUG: " << waiting << " packet(s) still waiting for parts at the end, first on switch " << firstSw->m_id
+		   << " (flow " << firstKey.first << ", seq " << firstKey.second << ", " << firstParts << " part(s) arrived).";
+	}
+	os << std::endl;
 }
 
 // This function can only be called in switch mode

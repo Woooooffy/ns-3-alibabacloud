@@ -238,6 +238,12 @@ namespace ns3 {
 			MscclChannel(int id, Ptr<CollectivesApplication> app);
 			~MscclChannel();
 			void ConnectSendPeer(int peerId);
+			// The receiving side of an in-switch reduction (see m_mergedGroups).
+			void AddMergedRecv(const std::vector<int16_t>& contributors);
+			bool IsMergedContributor(int16_t peer) const { return m_mergedFifoKey.count(peer) > 0; }
+			// A contributor's connection into this channel's merged FIFO; once every contributor's
+			// rx qp is in, RdmaHw steps them together (RdmaHw::MergeRxQps).
+			void RegisterMergedRxQp(int16_t contributor, Ptr<RdmaRxQueuePair> rxQp);
 			void SetupRecvPeer(int peerId);
 			//void SetupListener();
 			//void OnNewConnection(Ptr<Socket> newSock, const Address& from);
@@ -421,6 +427,17 @@ namespace ns3 {
 			// Receiving side: the qp this channel returns credits on, per (sender, lane). Created
 			// by the sender's SetupCreditReturn on this node's RdmaHw; closed in Close().
 			std::map<std::pair<int16_t, uint8_t>, Ptr<RdmaQueuePair>> m_creditQpToSender;
+			// In-switch reductions this channel receives (<tb recv="c1,c2,...">). The switches sum
+			// the contributors' streams, so each summed packet arrives on one contributor's
+			// connection -- whichever completed it -- and stands for the same bytes of all of them.
+			// Every contributor's arrivals therefore feed ONE FIFO, filed under the lowest
+			// contributor (m_mergedFifoKey: contributor -> that key), and its consumption returns a
+			// credit to every contributor (m_mergedGroups: key -> contributors). The tree owns each
+			// contributor's connection on this channel (the parser checks it), so nothing else
+			// shares the FIFO.
+			std::map<int16_t, int16_t> m_mergedFifoKey;
+			std::map<int16_t, std::vector<int16_t>> m_mergedGroups;
+			std::map<int16_t, std::map<int16_t, Ptr<RdmaRxQueuePair>>> m_mergedRxQps; // key -> contributor -> rx qp
 			// SendCredits, direct-link (socket) path, sending side, per receiving peer: credit costs
 			// of the sends posted so far, credits the receiver has returned, and the sends waiting
 			// for one, each with its fragments (already built, in posting order).

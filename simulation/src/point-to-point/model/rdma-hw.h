@@ -204,6 +204,10 @@ public:
 	void DeleteQueuePair(Ptr<RdmaQueuePair> qp);
 
 	Ptr<RdmaRxQueuePair> GetRxQp(uint32_t sip, uint32_t dip, uint16_t sport, uint16_t dport, uint16_t pg, bool create); // get a rxQp
+	// The rx qps of one in-switch reduction's contributors on this receiver (see
+	// RdmaRxQueuePair::m_mergedWith). Every member must already exist.
+	void MergeRxQps(const std::vector<Ptr<RdmaRxQueuePair>>& members);
+	void SendRxAck(Ptr<RdmaRxQueuePair> rxQp, int x, CustomHeader &ch, uint8_t ecnbits, uint32_t senderIp, uint16_t senderSport);
 	uint32_t GetNicIdxOfRxQp(Ptr<RdmaRxQueuePair> q); // get the NIC index of the rxQp
 	void DeleteRxQp(uint32_t dip, uint16_t pg, uint16_t dport);
 

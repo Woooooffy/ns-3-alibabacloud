@@ -9,20 +9,23 @@
 #include <type_traits>
 namespace ns3 {
 // TODO: double check predefined params for topology specificity
-#define MSCCL_MAX_NUM_STEPS 1024
+// 1536: OptCCL AllToAll on rail_optimized_256gpu_dual_plane at K = 32 chunks per pair puts
+// 1210 steps in one threadblock. Every threadblock's per-step arrays are sized by this, so it
+// scales the per-GPU mscclAlgorithm directly (see mscclAlgorithm::mscclTBs).
+#define MSCCL_MAX_NUM_STEPS 1536
 // A rail-optimized 256-GPU allgather puts up to 76 threadblocks (one per peer it talks
-// to) on a single channel, so this is 128 rather than the upstream 32. MAXCHANNELS is
-// traded down to keep MAXCHANNELS*MSCCL_MAX_NUM_THREAD_BLOCKS_PER_CHANNEL — the size of
-// mscclAlgorithm::mscclTBs, the dominant per-GPU allocation — unchanged at 1024.
+// to) on a single channel, so this is 128 rather than the upstream 32. TE-CCL's ncclize caps a
+// GPU at this many threadblocks per channel per direction (--max-tbs-per-channel) and spreads
+// further peers over further channels, so MAXCHANNELS is what grows with a schedule's peer count.
 #define MSCCL_MAX_NUM_THREAD_BLOCKS_PER_CHANNEL 128
-// Matches MAXCHANNELS*MSCCL_MAX_NUM_THREAD_BLOCKS_PER_CHANNEL (the mscclTBs storage capacity)
-// rather than an SM count: the real runtime also caps at 1024 thread blocks per GPU, and stores
-// the id in a plain int, so there is no narrower hardware ceiling to mirror here. One threadblock
-// per connection means the count grows with peers x channels -- large all-to-all schedules on
-// wide topologies (e.g. a 96-GPU alltoall) can need several hundred per GPU.
-#define MSCCL_MAX_NUM_THREAD_BLOCKS 1024
+// Not an SM count: the real runtime stores the id in a plain int, so there is no narrower
+// hardware ceiling to mirror here. One threadblock per connection means the count grows with
+// peers x channels -- OptCCL AllToAll on rail_optimized_256gpu_dual_plane at K = 32 needs 1109 per
+// GPU, hence 1280. mscclTBs holds MAXCHANNELS*MSCCL_MAX_NUM_THREAD_BLOCKS_PER_CHANNEL entries, which
+// the static_assert below keeps at least this large.
+#define MSCCL_MAX_NUM_THREAD_BLOCKS 1280
 // Threadblock ids are STORED as int16_t -- in mscclThreadBlock::dependentBid, and in the bid /
-// depbid locals threaded through collectives.cc -- which comfortably covers the 0..1023 range
+// depbid locals threaded through collectives.cc -- which comfortably covers the 0..1279 range
 // MSCCL_MAX_NUM_THREAD_BLOCKS allows; the static_assert below keeps that honest if either bound
 // ever changes.
 #define MSCCL_MAX_THREAD_BLOCK_ID (MSCCL_MAX_NUM_THREAD_BLOCKS - 1)
@@ -33,8 +36,10 @@ namespace ns3 {
 #define MSCCL_SLICESTEPS (NCCL_STEPS/4)
 #define MSCCL_CHUNKSTEPS (NCCL_STEPS/2)
 
-// No XML under scratch/xml_input declares more than 2 channels; 8 keeps ample headroom.
-#define MAXCHANNELS 8
+// 10: OptCCL AllToAll on rail_optimized_256gpu_dual_plane at K = 32, spread by ncclize's
+// 128-threadblocks-per-channel cap, uses 6 channels on a GPU; 10 x 128 = 1280 also matches
+// MSCCL_MAX_NUM_THREAD_BLOCKS.
+#define MAXCHANNELS 10
 
 static_assert(MAXCHANNELS*MSCCL_MAX_NUM_THREAD_BLOCKS_PER_CHANNEL >= MSCCL_MAX_NUM_THREAD_BLOCKS);
 // static_assert(MSCCL_MAX_NUM_STEPS <= 256, "MSCCL interpreter doesn't allow for more than nthreads dependences");
@@ -51,6 +56,10 @@ static_assert(MAXCHANNELS*MSCCL_MAX_NUM_THREAD_BLOCKS_PER_CHANNEL >= MSCCL_MAX_N
 // receivers in mscclThreadBlock::sendPeers and carries this sentinel in `sendpeer`, so every
 // code path that treats `sendpeer` as a single node id rejects it (it is < 0) instead of
 // silently sending to the first receiver only.
+//
+// The receiving mirror is an in-switch reduction (TE-CCL reduction_design.md 8.3): `<tb recv="2,3">`
+// takes ONE stream that the switches summed from every listed contributor. Such a threadblock stores
+// its contributors in mscclThreadBlock::recvPeers and carries this same sentinel in `recvpeer`.
 #define MSCCL_PEER_MULTICAST (-2)
 // Receivers one multicast threadblock may list. Bounds a fan-out to every other GPU of a
 // 257-GPU topology; the parser rejects a longer list rather than truncating it.
@@ -220,6 +229,10 @@ struct mscclThreadBlock {
   // multicast connection, the way `sendpeer` is the identity of a unicast one.
   int16_t nSendPeers;
   int16_t sendPeers[MSCCL_MAX_MULTICAST_PEERS];
+  // Every contributor of this threadblock's receives, ascending: 0 entries for no receive, 1 for a
+  // unicast (== recvpeer), >= 2 for an in-switch reduction, whose one merged stream sums them all.
+  int16_t nRecvPeers;
+  int16_t recvPeers[MSCCL_MAX_MULTICAST_PEERS];
   uint16_t nsteps;
   int8_t channelId; // associated channel. -1 indicates a threadblock with only local copies
   // step is used to index into this array. transfers[step] is the addr to transfer.
@@ -256,7 +269,13 @@ inline std::ostream& operator<<(std::ostream& os, const mscclThreadBlock& tb) {
     for (int16_t i = 0; i < tb.nSendPeers; ++i) os << (i ? "," : " ") << tb.sendPeers[i];
     os << ")";
   }
-  os << ", recvpeer=" << tb.recvpeer
+  os << ", recvpeer=" << tb.recvpeer;
+  if (tb.nRecvPeers > 1) {
+    os << " (in-switch reduction of";
+    for (int16_t i = 0; i < tb.nRecvPeers; ++i) os << (i ? "," : " ") << tb.recvPeers[i];
+    os << ")";
+  }
+  os
      << ", nsteps=" << tb.nsteps
      << ", channelId=" << static_cast<int>(tb.channelId)
      << " }\n";
@@ -358,7 +377,9 @@ struct mscclAlgorithm {
   int protocol;
   // the range of size in which this algorithm is performant
   int64_t minBytes; int64_t maxBytes;
-  // bid is used as an index into this array
+  // bid is used as an index into this array. Sized by the constants above, not by the schedule, and
+  // held by every GPU node: 114.9 MB per GPU at 1536 steps x 1280 threadblocks (58 MB at
+  // 1024 x 1024), so 29.4 GB for a 256-GPU topology whatever XML it runs.
   struct mscclThreadBlock mscclTBs[MAXCHANNELS*MSCCL_MAX_NUM_THREAD_BLOCKS_PER_CHANNEL];
   // number of channels needed by MSCCL algorithm
   int nChannels;

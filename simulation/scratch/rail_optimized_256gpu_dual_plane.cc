@@ -220,7 +220,7 @@ int main(int argc, char *argv[]) {
     std::string label = "rail_optimized_256gpu_dual_plane";
     // Which rail_optimized_256gpu_dual_plane_<coll> XML to run. `rate` picks the rate-annotated schedule
     // vs the _no_rate ablation.
-    std::string coll = "alltoall";  // allgather | alltoall
+    std::string coll = "alltoall";  // allgather | alltoall | reduce_scatter
     bool rate = true;
     // Make the per-flow XML "rate" a true target (accumulating token-bucket shaper) rather than
     // just an upper bound, so a flow paced below line rate actually runs at its assigned rate.
@@ -307,7 +307,7 @@ int main(int argc, char *argv[]) {
     CommandLine cmd;
     cmd.AddValue("inputBytes", "Total input size in bytes", inputBytes);
     cmd.AddValue("label", "Suffix for the congestion-monitor output CSVs", label);
-    cmd.AddValue("coll", "Collective to run: allgather | alltoall", coll);
+    cmd.AddValue("coll", "Collective to run: allgather | alltoall | reduce_scatter", coll);
     cmd.AddValue("rate", "Use the rate-annotated XML (false = the _no_rate ablation)", rate);
     cmd.AddValue("rateTargeting", "Treat per-flow XML rates as targets, not just caps", rateTargeting);
     cmd.AddValue("flowId", "Network only: carry msccl flow ids and install per-flow switch forwarding from the JSON (does not affect NIC selection)", flowId);
@@ -331,8 +331,8 @@ int main(int argc, char *argv[]) {
 
     if (nicSel != "schedule" && nicSel != "merged" && nicSel != "rr")
         NS_FATAL_ERROR("Unknown --nicSel value '" << nicSel << "' (expected schedule|merged|rr).");
-    if (coll != "allgather" && coll != "alltoall")
-        NS_FATAL_ERROR("Unknown --coll value '" << coll << "' (expected allgather|alltoall).");
+    if (coll != "allgather" && coll != "alltoall" && coll != "reduce_scatter")
+        NS_FATAL_ERROR("Unknown --coll value '" << coll << "' (expected allgather|alltoall|reduce_scatter).");
 
     NodeContainer gpunodes;
     NodeContainer regswtches;
@@ -1507,8 +1507,9 @@ int main(int argc, char *argv[]) {
     tester.SetLogMode(logMode);
     tester.SetMaxMismatches(maxMismatches);
     if (CORRECTNESS_CHECK) {
-        if (coll == "allgather") tester.SetupAllgather(topo, CHUNK_SIZE * N_CHUNKS);
-        else                     tester.SetupAlltoall(topo, CHUNK_SIZE * N_CHUNKS);
+        if (coll == "allgather")           tester.SetupAllgather(topo, CHUNK_SIZE * N_CHUNKS);
+        else if (coll == "reduce_scatter") tester.SetupReduceScatter(topo, CHUNK_SIZE * N_CHUNKS);
+        else                               tester.SetupAlltoall(topo, CHUNK_SIZE * N_CHUNKS);
     }
     else{
         NS_LOG_UNCOND("Skipping correctness check.");
@@ -1717,12 +1718,16 @@ int main(int argc, char *argv[]) {
         std::cout << std::endl;
     }
 
+    SwitchNode::PrintReduceStats(std::cout); // prints nothing unless a switch reduces
+
     // algorithm bandwidth: total data moved per rank / time
     std::cout << coll << " algorithm bandwidth: "
         << (double) INPUT_BYTES * N_NODES / simTime.GetSeconds() / 1e9 << " GB/s" << std::endl;
     if (CORRECTNESS_CHECK) {
         CollectiveTestResult res = (coll == "allgather")
             ? tester.VerifyAllgather(topo, CHUNK_SIZE * N_CHUNKS)
+            : (coll == "reduce_scatter")
+            ? tester.VerifyReduceScatter(topo, CHUNK_SIZE * N_CHUNKS)
             : tester.VerifyAlltoall(topo, CHUNK_SIZE * N_CHUNKS);
         if (res == CollectiveTestResult::TEST_OK) std::cout << coll << " verified." << std::endl;
         else std::cout << coll << " incorrect." << std::endl;

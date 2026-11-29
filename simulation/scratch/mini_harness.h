@@ -802,6 +802,7 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
     RdmaHw::PrintPaceStats(std::cout);
     RdmaHw::PrintAckReqStats(std::cout);
     RdmaHw::PrintMcastStats(std::cout); // prints nothing unless the schedule multicasts
+    SwitchNode::PrintReduceStats(std::cout); // prints nothing unless a switch reduces
 
     // algorithm bandwidth: total data moved per rank / time
     const std::string collName = opt.coll;
