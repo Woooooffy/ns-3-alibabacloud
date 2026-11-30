@@ -100,17 +100,22 @@ void NVSwitchNode::SendToDev(Ptr<Packet>p, CustomHeader &ch){
 		}
 
 
-		// admission control
+		// No admission control: the NVSwitch is modelled as congestion-free, an unbounded
+		// lossless buffer that never drops and never pauses its senders. Real NVLink is
+		// lossless (link-level credits, not RoCE PFC), and the RoCE MMU model does not fit it:
+		// SwitchMmu checked admission here but nothing ever sent a PFC pause, so once headroom
+		// filled under incast the switch dropped, and since the transport has no RTO a dropped
+		// tail packet hung the qp. On fast NVLink (1800GBps) the per-port headroom summed past
+		// SwitchMmu::buffer_size and GetPfcThreshold wrapped around uint32, which already gave
+		// exactly this behaviour by accident; all earlier 256-GPU / dual-plane results ran that
+		// way. Slower NVLink (e.g. A100 testbeds) did not wrap and dropped. The MMU still counts
+		// the bytes so the queue-length traces stay meaningful.
 		FlowIdTag t;
 		p->PeekPacketTag(t);
 		uint32_t inDev = t.GetFlowId();
 		if (qIndex != 0){ //not highest priority
-			if (m_mmu->CheckIngressAdmission(inDev, qIndex, p->GetSize()) && m_mmu->CheckEgressAdmission(idx, qIndex, p->GetSize())){			// Admission control
-				m_mmu->UpdateIngressAdmission(inDev, qIndex, p->GetSize());
-				m_mmu->UpdateEgressAdmission(idx, qIndex, p->GetSize());
-			}else{
-				return; // Drop
-			}
+			m_mmu->UpdateIngressAdmission(inDev, qIndex, p->GetSize());
+			m_mmu->UpdateEgressAdmission(idx, qIndex, p->GetSize());
 		}
 		m_bytes[inDev][idx][qIndex] += p->GetSize();
 		m_devices[idx]->SwitchSend(qIndex, p, ch);
