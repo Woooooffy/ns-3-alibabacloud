@@ -40,12 +40,17 @@ namespace ns3 {
 #define MSCCL_SLICESTEPS (NCCL_STEPS/4)
 #define MSCCL_CHUNKSTEPS (NCCL_STEPS/2)
 
-// 10: OptCCL AllToAll on rail_optimized_256gpu_dual_plane at K = 32, spread by ncclize's
-// 128-threadblocks-per-channel cap, uses 6 channels on a GPU; 10 x 128 = 1280 also matches
-// MSCCL_MAX_NUM_THREAD_BLOCKS.
-#define MAXCHANNELS 10
+// 512: ForestColl's writer (to_xml) gives every tree its own channel on each GPU pair, so its
+// channel count grows with the trees a pair carries: 193 on forestcoll_a100_16gpu at its
+// optimal k = 13, and 478 for the in-network trees on rail_optimized_256gpu_dual_plane (intra-
+// server pairs carry up to 394 trees). Channel state is sized from the schedule (see
+// mscclAlgorithm::mscclChannels), so the bound costs nothing until a schedule uses it; ids are
+// int16_t (mscclThreadBlock::channelId). OptCCL AllToAll there at K = 32, spread by ncclize's
+// 128-threadblocks-per-channel cap, uses 6.
+#define MAXCHANNELS 512
 
 static_assert(MAXCHANNELS*MSCCL_MAX_NUM_THREAD_BLOCKS_PER_CHANNEL >= MSCCL_MAX_NUM_THREAD_BLOCKS);
+static_assert(MAXCHANNELS - 1 <= INT16_MAX, "channel ids are stored as int16_t");
 // static_assert(MSCCL_MAX_NUM_STEPS <= 256, "MSCCL interpreter doesn't allow for more than nthreads dependences");
 
 #define MSCCL_INPUT_BUFFER 0
@@ -239,7 +244,7 @@ struct mscclThreadBlock {
   int16_t nRecvPeers;
   std::vector<int16_t> recvPeers;
   uint16_t nsteps;
-  int8_t channelId; // associated channel. -1 indicates a threadblock with only local copies
+  int16_t channelId; // associated channel (0..MAXCHANNELS-1). -1 indicates a threadblock with only local copies
   // The per-step arrays below are sized by the parser from this threadblock's <step> count (an
   // upper bound on transfers, dependences and reductions alike), not by MSCCL_MAX_NUM_STEPS.
   // Only indices below the counts the transfers record (nsteps, depencePointer +

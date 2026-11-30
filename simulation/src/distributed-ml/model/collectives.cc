@@ -1561,7 +1561,7 @@ namespace ns3 {
 	// per-step decision would be undecodable. Every schedule checked partitions cleanly anyway:
 	// a connection's steps either all name flow ids or none do, and the ones that do are exactly
 	// the fabric-crossing connections, so the intra-NVSwitch path drops out with no special case.
-	bool CollectivesApplication::ConnectionCarriesFlowIds(int16_t peer, int8_t chan){
+	bool CollectivesApplication::ConnectionCarriesFlowIds(int16_t peer, int16_t chan){
 		if (!m_networkFlowIds) return false;
 		auto key = std::make_pair(peer, chan);
 		auto cached = m_connFlowIds.find(key);
@@ -1618,7 +1618,7 @@ namespace ns3 {
 		return DynamicCast<GPU>(GetNode())->GetPeerBaseRtt(peer);
 	}
 
-	MscclChannel* CollectivesApplication::GetChannel(int8_t chanId){
+	MscclChannel* CollectivesApplication::GetChannel(int16_t chanId){
 		return &m_channels.at(chanId);
 	}
 
@@ -1695,7 +1695,7 @@ namespace ns3 {
 	void CollectivesApplication::RunStep(int16_t bid, int16_t sid){
 		// TODO: add realistic packet size modeling
 		mscclThreadBlock* tb = &(m_algo->mscclTBs[bid]);
-		int8_t chanId = tb->channelId;
+		int16_t chanId = tb->channelId;
 		MscclChannel* chan = &m_channels[chanId];
 		mscclTransfer* tran = &tb->transfers[sid];
 		// Signed: a multicast threadblock's sendpeer is MSCCL_PEER_MULTICAST (-2), which a

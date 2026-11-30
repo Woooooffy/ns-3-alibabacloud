@@ -386,7 +386,7 @@ namespace ns3 {
 			// definition for the kernel's rule.
 			std::vector<uint32_t> FusedSliceEnds(uint32_t nElems) const;
 
-			int8_t m_id;
+			int16_t m_id;
 			DataType::Type m_dataType;
 			TypeId m_socketType;
 			Ptr<CollectivesApplication> m_app;
@@ -536,7 +536,7 @@ namespace ns3 {
 			Ipv4Address GetPeerIp(int16_t peer);
 			uint32_t GetPeerWin(int16_t peer);
 			uint64_t GetPeerBaseRtt(int16_t peer);
-			MscclChannel* GetChannel(int8_t chanId); // lets a sender reach into the peer's matching channel directly
+			MscclChannel* GetChannel(int16_t chanId); // lets a sender reach into the peer's matching channel directly
 			// hands out a node-global, monotonically increasing counter for RDMA sport
 			// allocation (see MscclChannel::SetupRdmaSendPeer). Must be shared across every
 			// MscclChannel on this node, not scoped per channel -- the sport is the only field
@@ -568,7 +568,7 @@ namespace ns3 {
 			// the header, without needing a separate rule for the NVSwitch path. A schedule that
 			// did mix them would round up to "emit on all of this connection's steps", which stays
 			// correct: unlabelled steps send MSCCL_FLOW_ID_NONE and switches fall through to ECMP.
-			bool ConnectionCarriesFlowIds(int16_t peer, int8_t chan);
+			bool ConnectionCarriesFlowIds(int16_t peer, int16_t chan);
 			uint32_t GetFusedSendSlices() const { return m_fusedSendSlices; }
 			Time GetSendOverhead() const { return m_sendOverhead; }
 			uint32_t GetSendCredits() const { return m_sendCredits; }
@@ -749,7 +749,7 @@ namespace ns3 {
 			NicSelection m_nicSelection = NIC_SCHEDULED;
 			std::map<int16_t, uint8_t> m_rdmaLaneCount; // memoized GetRdmaLaneCount
 			bool m_networkFlowIds = true;    // NetworkFlowIds attribute; see ConnectionCarriesFlowIds
-			std::map<std::pair<int16_t, int8_t>, bool> m_connFlowIds; // memoized ConnectionCarriesFlowIds
+			std::map<std::pair<int16_t, int16_t>, bool> m_connFlowIds; // memoized ConnectionCarriesFlowIds
 			bool m_honorNetDeps = true;      // HonorNetDeps attribute; see TryScheduleNextStep
 			// HonorRemoteDeps attribute. Independent of HonorNetDeps: when off, remotenotify sends
 			// nothing and remotedep waits on nothing, so the run is identical to one on a
