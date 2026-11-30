@@ -2,6 +2,7 @@
 #ifdef HAVE_LIBXML2
 #include <libxml/parser.h>
 #include <libxml/tree.h>
+#include <libxml/xmlreader.h>
 #endif
 #include "json.hpp"
 #include "ns3/switch-node.h"
@@ -10,6 +11,7 @@
 #include "ns3/boolean.h"
 #include <algorithm>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <vector>
 #include <map>
@@ -246,37 +248,46 @@ namespace ns3
 	// dependences and the `re` steps it fuses into one. So it names transfer i exactly when it
 	// equals that transfer's global step, computed here with the runtime's own increments.
 	// Without nops or fused reductions the two numberings coincide.
-	static int16_t GlobalStepOfTransfer(const struct mscclThreadBlock* tb, uint16_t sid){
+	// Each transfer's global step, in order. Every transfer advances the count by at least one, so
+	// the list is strictly increasing.
+	static std::vector<int16_t> GlobalStepsOfTransfers(const struct mscclThreadBlock* tb){
+		std::vector<int16_t> out(tb->nsteps);
 		int32_t g = -1;
-		for (uint16_t i = 0; i <= sid; ++i){
+		for (uint16_t i = 0; i < tb->nsteps; ++i){
 			const struct mscclTransfer& t = tb->transfers[i];
 			g += 1 + (t.numDependences > 0 ? t.numDependences - 1 : 0)
 				+ (t.type == MSCCL_REDUCE && t.numReductions > 0 ? t.numReductions - 1 : 0);
+			out[i] = (int16_t) g;
 		}
-		return (int16_t) g;
+		return out;
 	}
-	static int TransferAtGlobalStep(const struct mscclThreadBlock* tb, int16_t step){
-		for (uint16_t i = 0; i < tb->nsteps; ++i){
-			const int16_t g = GlobalStepOfTransfer(tb, i);
-			if (g == step) return i;
-			if (g > step) break;
-		}
-		return -1;
+	// The transfer whose global step is `step`, or -1 if a folded nop or fused re holds it.
+	static int TransferAtGlobalStep(const std::vector<int16_t>& globalSteps, int16_t step){
+		auto it = std::lower_bound(globalSteps.begin(), globalSteps.end(), step);
+		return (it != globalSteps.end() && *it == step) ? (int) (it - globalSteps.begin()) : -1;
 	}
 	static AlgoParseResult ValidateNetDeps(struct mscclAlgorithm* algo, int gpuId){
+		// Computed once per threadblock that is depended on: the count is a running sum, and a
+		// 1000-step threadblock can be the target of a thousand dependences.
+		std::vector<std::vector<int16_t>> globalSteps(algo->nBlocks);
+		std::vector<bool> haveGlobalSteps(algo->nBlocks, false);
 		for (int bid = 0; bid < algo->nBlocks; ++bid){
 			struct mscclThreadBlock* tb = &algo->mscclTBs[bid];
 			for (uint16_t sid = 0; sid < tb->nsteps; ++sid){
 				struct mscclTransfer* tran = &tb->transfers[sid];
 				if (tran->netDepBid == MSCCL_NETDEP_NONE) continue;
-				if (tran->netDepBid >= algo->nBlocks){
+				if (tran->netDepBid < 0 || tran->netDepBid >= algo->nBlocks){
 					NS_LOG_WARN("MSCCL: tb " << bid << " step " << sid << " on GPU (" << gpuId
 						<< ") has a network dependence on threadblock " << tran->netDepBid
 						<< ", which does not exist on this GPU (" << algo->nBlocks << " threadblocks).");
 					return AlgoParseResult::INVALID_USE_ERROR;
 				}
 				struct mscclThreadBlock* dep = &algo->mscclTBs[tran->netDepBid];
-				const int depSid = (tran->netDepStep < 0) ? -1 : TransferAtGlobalStep(dep, tran->netDepStep);
+				if (!haveGlobalSteps[tran->netDepBid]){
+					globalSteps[tran->netDepBid] = GlobalStepsOfTransfers(dep);
+					haveGlobalSteps[tran->netDepBid] = true;
+				}
+				const int depSid = (tran->netDepStep < 0) ? -1 : TransferAtGlobalStep(globalSteps[tran->netDepBid], tran->netDepStep);
 				if (depSid < 0){
 					NS_LOG_WARN("MSCCL: tb " << bid << " step " << sid << " on GPU (" << gpuId
 						<< ") has a network dependence on step " << tran->netDepStep << " of threadblock "
@@ -339,10 +350,20 @@ namespace ns3
 		std::map<std::tuple<int, int, int>, std::vector<SendUse>> sendUses;
 		std::map<std::tuple<int, int, int>, RecvUse> recvUses;
 		int nRanks = GetNGpuNodes();
-		xmlDocPtr doc = xmlReadFile(file_path, NULL, 0);
-	  if (!doc) return AlgoParseResult::FILE_READ_ERROR;
+		// Streamed rather than read whole: the reader holds the <algo> element (attributes only)
+		// and one <gpu> subtree at a time, expanded in full when the loop below reaches it and
+		// freed as the reader moves to its next sibling. The per-GPU code walks that subtree as it
+		// walked the whole document's, in the same order. A whole-file DOM costs about 21x the
+		// file (23.5 GB for a 1.1 GB schedule); this costs one GPU's share of it.
+		std::unique_ptr<xmlTextReader, void (*)(xmlTextReaderPtr)> reader(
+			xmlReaderForFile(file_path, NULL, 0), xmlFreeTextReader);
+		if (!reader) return AlgoParseResult::FILE_READ_ERROR;
+		xmlTextReaderPtr rd = reader.get();
+		int readRc;
+		while ((readRc = xmlTextReaderRead(rd)) == 1 && xmlTextReaderNodeType(rd) != XML_READER_TYPE_ELEMENT) {}
+		if (readRc != 1) return AlgoParseResult::FILE_READ_ERROR;
 
-  	xmlNodePtr root = xmlDocGetRootElement(doc);
+  	xmlNodePtr root = xmlTextReaderCurrentNode(rd);
   	if (!root || xmlStrcmp(root->name, BAD_CAST "algo") != 0)
     	return AlgoParseResult::XML_PARSE_ERROR;
 
@@ -358,6 +379,11 @@ namespace ns3
 		int nChunksPerLoop;
   	XML_GET_PROP_INT(root, "nchannels", nChannels);
   	XML_GET_PROP_INT(root, "nchunksperloop", nChunksPerLoop);
+		// Every channel's state is held per GPU, up to MAXCHANNELS (see mscclAlgorithm::mscclChannels).
+		if (nChannels < 0 || nChannels > MAXCHANNELS){
+			NS_LOG_WARN("MSCCL: nchannels (" << nChannels << ") must be between 0 and " << MAXCHANNELS << ".");
+			return AlgoParseResult::INVALID_USE_ERROR;
+		}
 		// Reset per-parse algorithm summary captured for the topo-driven helper/tester paths.
 		m_nChannels = nChannels;
 		m_nChunksPerLoop = nChunksPerLoop;
@@ -431,9 +457,18 @@ namespace ns3
 		};
 
   	/* ---- Iterate over <gpu> nodes ---- */
-  	for (xmlNodePtr gpu = root->children; gpu; gpu = gpu->next) {
-    	if (gpu->type != XML_ELEMENT_NODE) continue;
-    	if (xmlStrcmp(gpu->name, BAD_CAST "gpu") != 0) continue;
+		// Each turn moves the reader to the next <gpu> child of <algo> -- past the previous one's
+		// subtree, which that frees -- and expands it. Anything else at depth 1 is skipped, as the
+		// DOM walk skipped it.
+  	for (xmlNodePtr gpu = nullptr;;) {
+			readRc = gpu ? xmlTextReaderNext(rd) : xmlTextReaderRead(rd);
+			while (readRc == 1 && !(xmlTextReaderNodeType(rd) == XML_READER_TYPE_ELEMENT && xmlTextReaderDepth(rd) == 1
+				&& xmlStrcmp(xmlTextReaderConstName(rd), BAD_CAST "gpu") == 0))
+				readRc = xmlTextReaderRead(rd);
+			if (readRc < 0) return AlgoParseResult::FILE_READ_ERROR;
+			if (readRc == 0) break;
+			gpu = xmlTextReaderExpand(rd);
+			if (!gpu) return AlgoParseResult::FILE_READ_ERROR;
 
     	int gpuId, iChunks, oChunks, sChunks;
     	XML_GET_PROP_INT(gpu, "id", gpuId);
@@ -449,7 +484,16 @@ namespace ns3
 			if (gpuNode->GetId() != static_cast<uint32_t>(gpuId)) NS_FATAL_ERROR("Node Id mismatch; double check node initialization order.");
 
 			struct mscclAlgorithm* mscclAlgo = gpuNode->GetAlgo();
-			memset(mscclAlgo, 0, sizeof(*mscclAlgo));
+			// Value-initialized: every scalar is 0, as the memset of the fixed-size struct left them,
+			// and the schedule-sized arrays start empty and are grown below.
+			*mscclAlgo = mscclAlgorithm{};
+			mscclAlgo->mscclChannels.resize(nChannels);
+			{
+				int nTbs = 0;
+				for (xmlNodePtr tb = gpu->children; tb; tb = tb->next)
+					if (tb->type == XML_ELEMENT_NODE && xmlStrcmp(tb->name, BAD_CAST "tb") == 0) ++nTbs;
+				mscclAlgo->mscclTBs.reserve(std::min(nTbs, MSCCL_MAX_NUM_THREAD_BLOCKS));
+			}
   		mscclAlgo->isValid = false;
     	mscclAlgo->nScratchChunks = sChunks;
 			mscclAlgo->ngpus=ngpus;
@@ -566,6 +610,7 @@ namespace ns3
 					return AlgoParseResult::INVALID_USE_ERROR;
 				}
 				blockExists[bid] = 1;
+				if (bid >= (int) mscclAlgo->mscclTBs.size()) mscclAlgo->mscclTBs.resize(bid + 1);
 
 				if (recvpeer == gpuId || sendpeer == gpuId){
 					NS_LOG_WARN("MSCCL: peer (" << recvpeer << ", " << sendpeer << ") and gpu id (" << gpuId << ") must be different.");
@@ -573,6 +618,18 @@ namespace ns3
 				}
 				struct mscclThreadBlock* sTB = &mscclAlgo->mscclTBs[bid];
 				sTB->nsteps = 0;
+				{
+					// Every per-step array is indexed by a counter that moves at most once per <step>,
+					// so the step count bounds them all (remoteNotifyRank, packed, grows as it fills).
+					size_t nXmlSteps = 0;
+					for (xmlNodePtr c = tb->children; c; c = c->next)
+						if (c->type == XML_ELEMENT_NODE && xmlStrcmp(c->name, BAD_CAST "step") == 0) ++nXmlSteps;
+					sTB->transfers.assign(nXmlSteps, mscclTransfer{});
+					sTB->dependentBid.assign(nXmlSteps, 0);
+					sTB->dependentStep.assign(nXmlSteps, 0);
+					sTB->dependentPacing.assign(nXmlSteps, 0);
+					sTB->reductionSrcOffsets.assign(nXmlSteps, 0);
+				}
 				if ((recvpeer < -1 && recvPeerList.size() == 1) || (sendpeer < -1 && sendPeerList.size() == 1)){
 					NS_LOG_WARN("MSCCL: wrong recvpeer (" << recvpeer << ") or sendpeer (" << sendpeer << ") in threadblock (" << bid << ") on gpu (" << gpuId << ").");
 					return INVALID_USE_ERROR;
@@ -596,7 +653,7 @@ namespace ns3
 				else if (sendpeer == MSCCL_PEER_MULTICAST)
 					for (int p : sendPeerList) tbPeers.push_back((int16_t) p);
 				sTB->nSendPeers = (int16_t) tbPeers.size();
-				for (size_t i = 0; i < tbPeers.size(); ++i) sTB->sendPeers[i] = tbPeers[i];
+				sTB->sendPeers = tbPeers;
 				const bool isMulticast = (sendpeer == MSCCL_PEER_MULTICAST);
 				if (isMulticast) ++m_nMulticastBlocks;
 				// Contributor set, ascending: empty, one unicast peer, or an in-switch reduction's list.
@@ -605,7 +662,7 @@ namespace ns3
 				else if (recvpeer == MSCCL_PEER_MULTICAST)
 					for (int p : recvPeerList) tbRecvPeers.push_back((int16_t) p);
 				sTB->nRecvPeers = (int16_t) tbRecvPeers.size();
-				for (size_t i = 0; i < tbRecvPeers.size(); ++i) sTB->recvPeers[i] = tbRecvPeers[i];
+				sTB->recvPeers = tbRecvPeers;
 				const bool isMerge = (recvpeer == MSCCL_PEER_MULTICAST);
 				if (isMerge) ++m_nMergeBlocks;
 				// Per-threadblock tallies for the cross-GPU connection check after the parse.
@@ -624,7 +681,15 @@ namespace ns3
 				sTB->channelId = channelId;
 
 				// setting the summary of the msccl aglorithm in msccl channels
+				// A threadblock may name a channel at or past nchannels (below MAXCHANNELS); it gets its
+				// own entry, as it had one in the fixed-size array.
+				if (sTB->channelId >= (int) mscclAlgo->mscclChannels.size()) mscclAlgo->mscclChannels.resize(sTB->channelId + 1);
 				mscclChannelInfo* mscclChannel = &mscclAlgo->mscclChannels[sTB->channelId];
+				// The entry this threadblock accumulates into (see mscclChannelInfo).
+				if ((int) mscclChannel->sendPeerInfo.size() <= mscclChannel->nSendPeers)
+					mscclChannel->sendPeerInfo.resize(mscclChannel->nSendPeers + 1);
+				if ((int) mscclChannel->recvPeerInfo.size() <= mscclChannel->nRecvPeers)
+					mscclChannel->recvPeerInfo.resize(mscclChannel->nRecvPeers + 1);
 
 				int numDependences = 0;
 				int oldDependencePointer = 0; // inidcator of where the dependences started for nop
@@ -968,6 +1033,12 @@ namespace ns3
 
 
 					if (transferType != -1) {
+						// Distinct s values below MSCCL_MAX_NUM_STEPS already imply this; repeated ones do not.
+						if (numTransfers >= MSCCL_MAX_NUM_STEPS){
+							NS_LOG_WARN("MSCCL: threadblock (" << bid << ") on GPU (" << gpuId << ") has more than "
+								<< MSCCL_MAX_NUM_STEPS << " transfers.");
+							return AlgoParseResult::INVALID_USE_ERROR;
+						}
 						struct mscclTransfer* msccltran = &sTB->transfers[numTransfers];
 						msccltran->type = transferType;
 						msccltran->srcoffset = srcoffset;
@@ -977,7 +1048,7 @@ namespace ns3
 						msccltran->dstoffset = dstoffset;
 						msccltran->mscclFlowId = mscclFlowId;
 						msccltran->rate = rate;
-						// mscclAlgo is memset to 0 at parse start, so these must be written on every
+						// mscclAlgo is zeroed at parse start, so these must be written on every
 						// transfer -- otherwise an absent attribute would read as gate 0.
 						msccltran->netGate = netGate;
 						msccltran->netWait = netWait;
@@ -993,7 +1064,8 @@ namespace ns3
 							return AlgoParseResult::INVALID_USE_ERROR;
 						}
 						for (int16_t waiter : remoteNotify){
-							sTB->remoteNotifyRank[numRemoteNotifyEntries++] = waiter;
+							sTB->remoteNotifyRank.push_back(waiter);
+							++numRemoteNotifyEntries;
 							++remoteNotifiesPerPair[std::make_pair(gpuId, (int) waiter)];
 							++m_nRemoteNotifies;
 						}
@@ -1490,7 +1562,6 @@ namespace ns3
 				  " dependences allow, so a time-indexed schedule will not be paced as solved."
 				: ""));
 
-		xmlFreeDoc(doc);
 		return ALGO_PARSE_SUCCESS;
 	#else
 	NS_FATAL_ERROR("libxml2 support not enabled");

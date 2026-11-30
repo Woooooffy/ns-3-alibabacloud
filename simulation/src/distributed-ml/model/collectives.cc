@@ -1593,7 +1593,7 @@ namespace ns3 {
 	std::vector<int16_t> CollectivesApplication::GetSendGroup(int16_t bid) const {
 		const mscclThreadBlock* tb = &m_algo->mscclTBs[bid];
 		if (tb->nSendPeers < 2) return {};
-		return std::vector<int16_t>(tb->sendPeers, tb->sendPeers + tb->nSendPeers);
+		return tb->sendPeers;
 	}
 
 	bool CollectivesApplication::IsRdmaPeer(int16_t peer){
@@ -2367,7 +2367,7 @@ namespace ns3 {
 			for (int16_t bid = 0; bid < m_algo->nBlocks; ++bid){
 				const mscclThreadBlock* tb = &m_algo->mscclTBs[bid];
 				if (tb->channelId == i && tb->nRecvPeers > 1)
-					chan->AddMergedRecv(std::vector<int16_t>(tb->recvPeers, tb->recvPeers + tb->nRecvPeers));
+					chan->AddMergedRecv(tb->recvPeers);
 			}
 			for (int s = 0; s < chanInfo->nSendPeers; ++s){
 				int16_t peer = chanInfo->sendPeerInfo[s].peer;
@@ -2633,8 +2633,13 @@ namespace ns3 {
 	}
 
 	bool CollectivesApplication::IsComplete(std::string* why) const{
+		// A depid naming a threadblock the GPU does not have still gets a TBState (the lookup in
+		// TryScheduleNextStep creates it); it reads as a threadblock with no steps, as the zeroed
+		// slot of the old fixed-size array did.
+		static const mscclThreadBlock noBlock{};
 		for (const auto& pair : m_TBStates){
-			const mscclThreadBlock* tb = &m_algo->mscclTBs[pair.first];
+			const mscclThreadBlock* tb = pair.first >= 0 && pair.first < m_algo->nBlocks
+				? &m_algo->mscclTBs[pair.first] : &noBlock;
 			if (pair.second.busy || pair.second.local_step < tb->nsteps || pair.second.iter + 1 < m_nLoops){
 				if (!why) return false;
 				// Name the gate too when the tb is parked on one: a gate that never opens drains

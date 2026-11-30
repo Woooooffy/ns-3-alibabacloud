@@ -7,11 +7,15 @@
 #include <cstring>
 #include <limits>
 #include <type_traits>
+#include <vector>
 namespace ns3 {
-// TODO: double check predefined params for topology specificity
+// The four schedule bounds below (steps, threadblocks, threadblocks per channel, channels) are
+// limits the XML parser enforces, not storage: every per-GPU and per-threadblock array is sized
+// from the schedule as it is parsed (see mscclAlgorithm::mscclTBs). They stay fixed because
+// emitters check their output against them, and MSCCL_MAX_NUM_STEPS is also the stride of the
+// runtime's step flags (COMPUTE_FLAG in collectives.cc).
 // 1536: OptCCL AllToAll on rail_optimized_256gpu_dual_plane at K = 32 chunks per pair puts
-// 1210 steps in one threadblock. Every threadblock's per-step arrays are sized by this, so it
-// scales the per-GPU mscclAlgorithm directly (see mscclAlgorithm::mscclTBs).
+// 1210 steps in one threadblock.
 #define MSCCL_MAX_NUM_STEPS 1536
 // A rail-optimized 256-GPU allgather puts up to 76 threadblocks (one per peer it talks
 // to) on a single channel, so this is 128 rather than the upstream 32. TE-CCL's ncclize caps a
@@ -21,8 +25,8 @@ namespace ns3 {
 // Not an SM count: the real runtime stores the id in a plain int, so there is no narrower
 // hardware ceiling to mirror here. One threadblock per connection means the count grows with
 // peers x channels -- OptCCL AllToAll on rail_optimized_256gpu_dual_plane at K = 32 needs 1109 per
-// GPU, hence 1280. mscclTBs holds MAXCHANNELS*MSCCL_MAX_NUM_THREAD_BLOCKS_PER_CHANNEL entries, which
-// the static_assert below keeps at least this large.
+// GPU, hence 1280. The static_assert below keeps MAXCHANNELS*MSCCL_MAX_NUM_THREAD_BLOCKS_PER_CHANNEL
+// at least this large, so the per-channel cap never binds before the total.
 #define MSCCL_MAX_NUM_THREAD_BLOCKS 1280
 // Threadblock ids are STORED as int16_t -- in mscclThreadBlock::dependentBid, and in the bid /
 // depbid locals threaded through collectives.cc -- which comfortably covers the 0..1279 range
@@ -226,30 +230,35 @@ struct mscclThreadBlock {
   int16_t recvpeer;
   // Every receiver of this threadblock's sends, ascending: 0 entries for no sender, 1 for a
   // unicast (== sendpeer), >= 2 for a switch multicast. The full set is the identity of a
-  // multicast connection, the way `sendpeer` is the identity of a unicast one.
+  // multicast connection, the way `sendpeer` is the identity of a unicast one. nSendPeers ==
+  // sendPeers.size(), at most MSCCL_MAX_MULTICAST_PEERS.
   int16_t nSendPeers;
-  int16_t sendPeers[MSCCL_MAX_MULTICAST_PEERS];
+  std::vector<int16_t> sendPeers;
   // Every contributor of this threadblock's receives, ascending: 0 entries for no receive, 1 for a
   // unicast (== recvpeer), >= 2 for an in-switch reduction, whose one merged stream sums them all.
   int16_t nRecvPeers;
-  int16_t recvPeers[MSCCL_MAX_MULTICAST_PEERS];
+  std::vector<int16_t> recvPeers;
   uint16_t nsteps;
   int8_t channelId; // associated channel. -1 indicates a threadblock with only local copies
+  // The per-step arrays below are sized by the parser from this threadblock's <step> count (an
+  // upper bound on transfers, dependences and reductions alike), not by MSCCL_MAX_NUM_STEPS.
+  // Only indices below the counts the transfers record (nsteps, depencePointer +
+  // numDependences, ...) are meaningful.
   // step is used to index into this array. transfers[step] is the addr to transfer.
-  int16_t dependentBid[MSCCL_MAX_NUM_STEPS]; // -1 if not dependent on any threadblock
-  int16_t dependentStep[MSCCL_MAX_NUM_STEPS];
+  std::vector<int16_t> dependentBid; // -1 if not dependent on any threadblock
+  std::vector<int16_t> dependentStep;
   // 1 if this dependence is an epoch-PACING gate rather than a data dependence (XML depid with
   // the MSCCL_PACING_DEPID_SUFFIX, e.g. depid="2p"). A recv-sourced pacing gate rides depid/deps
   // because the runtime edge is identical -- "wait until that recv has landed" -- but it orders
   // the wire, not buffer readiness, so it belongs to the netDeps ablation: enforced only while
   // HonorNetDeps is on. The slot counts toward numDependences either way, so global step
   // numbering does not depend on the knob.
-  int8_t dependentPacing[MSCCL_MAX_NUM_STEPS];
+  std::vector<int8_t> dependentPacing;
   // Waiter ranks of every remotenotify in this threadblock, packed; see
-  // mscclTransfer::remoteNotifyPointer.
-  int16_t remoteNotifyRank[MSCCL_MAX_NUM_STEPS];
-  int16_t reductionSrcOffsets[MSCCL_MAX_NUM_STEPS]; // in case there are multiple reductions with the same dstwewqwqew
-  struct mscclTransfer transfers[MSCCL_MAX_NUM_STEPS];
+  // mscclTransfer::remoteNotifyPointer. At most MSCCL_MAX_NUM_STEPS entries.
+  std::vector<int16_t> remoteNotifyRank;
+  std::vector<int16_t> reductionSrcOffsets; // in case there are multiple reductions with the same dst
+  std::vector<struct mscclTransfer> transfers;
   int64_t pad;
 };
 
@@ -257,7 +266,7 @@ struct mscclThreadBlock {
 // guard must reject exactly the ids this field cannot hold, no more and no less.
 static_assert(MSCCL_MAX_THREAD_BLOCK_ID <=
                   std::numeric_limits<
-                      std::remove_extent<decltype(mscclThreadBlock::dependentBid)>::type>::max(),
+                      decltype(mscclThreadBlock::dependentBid)::value_type>::max(),
               "MSCCL_MAX_THREAD_BLOCK_ID exceeds the type threadblock ids are stored in");
 
 // print method
@@ -326,9 +335,12 @@ inline std::ostream& operator<<(std::ostream& os, const mscclChannelPeerInfo& in
 }
 
 struct mscclChannelInfo {
-  struct mscclChannelPeerInfo sendPeerInfo[MSCCL_MAX_NUM_THREAD_BLOCKS_PER_CHANNEL];
+  // Entries [0, nSendPeers) are the channel's unicast send peers. The parser keeps one more entry
+  // at the back, the one the threadblock being parsed accumulates into, so size() is nSendPeers + 1
+  // (at most MSCCL_MAX_NUM_THREAD_BLOCKS_PER_CHANNEL + 1). Likewise for the receive side.
+  std::vector<struct mscclChannelPeerInfo> sendPeerInfo;
   int nSendPeers;
-  struct mscclChannelPeerInfo recvPeerInfo[MSCCL_MAX_NUM_THREAD_BLOCKS_PER_CHANNEL];
+  std::vector<struct mscclChannelPeerInfo> recvPeerInfo;
   int nRecvPeers;
 };
 
@@ -377,10 +389,10 @@ struct mscclAlgorithm {
   int protocol;
   // the range of size in which this algorithm is performant
   int64_t minBytes; int64_t maxBytes;
-  // bid is used as an index into this array. Sized by the constants above, not by the schedule, and
-  // held by every GPU node: 114.9 MB per GPU at 1536 steps x 1280 threadblocks (58 MB at
-  // 1024 x 1024), so 29.4 GB for a 256-GPU topology whatever XML it runs.
-  struct mscclThreadBlock mscclTBs[MAXCHANNELS*MSCCL_MAX_NUM_THREAD_BLOCKS_PER_CHANNEL];
+  // bid is used as an index into this array; nBlocks entries, sized from the schedule by the parser
+  // (it used to be a fixed MAXCHANNELS*128 threadblocks of MSCCL_MAX_NUM_STEPS steps each: 114.9 MB
+  // on every GPU node whatever XML it ran).
+  std::vector<struct mscclThreadBlock> mscclTBs;
   // number of channels needed by MSCCL algorithm
   int nChannels;
   // number of necessary threadblock
@@ -388,7 +400,8 @@ struct mscclAlgorithm {
   // number of threads in a threadblock
   int nThreads;
   // the arrays in this struct can be inferred from mscclTB. they are created to use NCCL API easily
-  struct mscclChannelInfo mscclChannels[MAXCHANNELS];
+  // At least nChannels entries (at most MAXCHANNELS), one per channel any threadblock uses.
+  std::vector<struct mscclChannelInfo> mscclChannels;
   // number of scratch chunks that MSCCL will use
   int nScratchChunks;
   int8_t needsProxy;
