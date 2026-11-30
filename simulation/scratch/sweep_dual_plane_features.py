@@ -144,6 +144,14 @@ CONFIGS = collections.OrderedDict([
     # the real round permutation and channel assignment, not a hand-rolled ring -- and exist
     # for every mini_* topology and every partial scenario. See README_nccl_alltoall.md.
     ("p2p",        dict(rate=0, netDeps=0, flowId=0, nicSel="merged", remoteDeps=0, sched="p2p")),
+    # Another planner's schedule (OptCCL's step schedule, lowered by ncclize: see the experiments
+    # repo, scripts/rail256), run both ways: as the baseline flags run any schedule
+    # (<stem>_<coll>_optccl_no_rate.xml, no rates, gates or flow ids), and with every one of our
+    # runtime features on (<stem>_<coll>_optccl.xml, ncclize's rates, net gates and flow ids
+    # kept, routed by json_input/<stem>_<coll>_optccl.json), so the features are measured on a
+    # schedule that is not ours too.
+    ("optccl",     dict(rate=0, netDeps=0, flowId=0, nicSel="merged", remoteDeps=0, sched="optccl")),
+    ("optccl-all", dict(rate=1, netDeps=1, flowId=1, nicSel="schedule", remoteDeps=1, sched="optccl")),
     # The remote pacing gates (remotedep/remotenotify) as their own knob, alone and subtracted
     # from the full set. Opt-in: only schedules that carry remote gates (2B and 2C today) can tell these
     # apart from baseline and all, so on everything else they would be duplicate runs. The
@@ -501,7 +509,7 @@ def nic_interval_ns(input_bytes, prog, host_tx_gbps, target_samples=500):
 
 def run_one(pair_bytes, name, flags, args, prog, no_build):
     input_bytes = pair_bytes * prog.pair_ranks
-    label = f"sweep_{prog.slug(args)}_{name}_{fmt_size(pair_bytes)}"
+    label = f"sweep_{prog.slug(args)}_{name}_{fmt_size(pair_bytes)}" + ("_verify" if args.verify else "")
     # The NIC bandwidth trace is a periodic event per NIC for the whole run -- a few hundred
     # samples x every GPU NIC, all of it scheduler work the collective does not need. 0 turns
     # the sampling off in the scratch, which is what --no-nic-bw is for when only the latency
@@ -538,8 +546,8 @@ def run_one(pair_bytes, name, flags, args, prog, no_build):
             # size range is the largest allocation in the run, and it measures nothing this
             # table reports. Verify once with a single run, then sweep. Dropped silently for
             # scratches that do not declare the flag.
-            "--correctness=0",
-            "--checkLog=silent"]
+            f"--correctness={1 if args.verify else 0}",
+            f"--checkLog={'minimal' if args.verify else 'silent'}"]
     argv, dropped = prog.filter(argv)
     if dropped and not run_one.warned:
         print(f"  note: {prog.name} declares no " + ", ".join(f"--{d}" for d in sorted(set(dropped)))
@@ -569,6 +577,14 @@ def run_one(pair_bytes, name, flags, args, prog, no_build):
         sys.stderr.write(out[-4000:])
         raise SystemExit(f"run failed ({name}, {fmt_size(pair_bytes)}): exit {proc.returncode}")
 
+    if args.verify:
+        # The tester prints "<coll> verified." or "<coll> incorrect."; a scratch that declares
+        # no --correctness prints neither, which is a failure here too, not a pass.
+        if not re.search(rf"^{re.escape(args.coll)} verified\.", out, re.M):
+            sys.stderr.write(out[-4000:])
+            raise SystemExit(f"NOT verified ({name}, {fmt_size(pair_bytes)}); see run_{label}.log")
+        print(f"  [{name:8s}] {args.coll} verified ({wall:.0f}s wall)", flush=True)
+        return None
     sim = re.search(r"Total simulated time:\s*(\d+)", out)
     if not sim:
         sys.stderr.write(out[-4000:])
@@ -864,6 +880,10 @@ def main():
     ap.add_argument("--skip-build", action="store_true",
                     help="assume the target is already built, so even the first run is --no-build")
     ap.add_argument("--force", action="store_true", help="re-run points already in results.csv")
+    ap.add_argument("--verify", action="store_true",
+                    help="run each config once, at --start, with the correctness check on "
+                    "(--correctness=1), and stop unless the program prints '<coll> verified.'; "
+                    "writes no rows to results.csv. Run it before sweeping a new schedule")
     ap.add_argument("--dry-run", action="store_true", help="print the commands and stop")
     ap.add_argument("--tables-only", action="store_true", help="reprint tables from results.csv")
     args = ap.parse_args()
@@ -992,8 +1012,8 @@ def sweep_one(prog, args):
             f"{prog.name} declares no --syncBlocks, so --sync-blocks would silently produce a "
             f"table of unbarriered runs named '<config>{SYNC_SUFFIX}'. Add the knob to the "
             "scratch (see rail_optimized_256gpu_dual_plane.cc) or drop --sync-blocks.")
-    sweep = sizes(args.start, args.end, args.step)
-    done = load(results)
+    sweep = [args.start] if args.verify else sizes(args.start, args.end, args.step)
+    done = {} if args.verify else load(results)
     # Per program, not per process: which --flags a scratch is missing is a fact about that
     # scratch, so the note has to be allowed to print again for the next one.
     run_one.warned = False
@@ -1050,6 +1070,9 @@ def sweep_one(prog, args):
                       f"  nic {row['nic_mean_gbps']} Gbps"
                       f"  ({row['wall_s']:.0f}s wall)", flush=True)
         if args.dry_run:
+            return
+        if args.verify:          # nothing measured: leave results.csv and tables.md as they are
+            print(f"\nall verified; logs in {args.outdir}")
             return
 
     print()

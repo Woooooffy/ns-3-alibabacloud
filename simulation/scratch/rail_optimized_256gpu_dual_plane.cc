@@ -221,6 +221,10 @@ int main(int argc, char *argv[]) {
     // Which rail_optimized_256gpu_dual_plane_<coll> XML to run. `rate` picks the rate-annotated schedule
     // vs the _no_rate ablation.
     std::string coll = "alltoall";  // allgather | alltoall | reduce_scatter
+    // Fill every rank's buffers with real data and compare each output with the collective's.
+    // Off by default: the tester allocates every rank's full expected output, the largest
+    // allocation at the top of a sweep. Verify once at a small size with --correctness=1.
+    bool correctness = false;
     bool rate = true;
     // Make the per-flow XML "rate" a true target (accumulating token-bucket shaper) rather than
     // just an upper bound, so a flow paced below line rate actually runs at its assigned rate.
@@ -318,6 +322,7 @@ int main(int argc, char *argv[]) {
     cmd.AddValue("remoteDeps", "Honor the XML remotedep/remotenotify cross-GPU pacing gates, independently of netDeps (false = no notification is sent or waited on)", remoteDeps);
     cmd.AddValue("qlenRows", "Write the per-packet switch queue trace (0 = only the per-port peak summary, which is all a large sweep can afford on disk)", qlenRows);
     cmd.AddValue("nicBwInterval", "Sample every GPU NIC's transmitted bytes this often, in ns (0 = off). Try 100 at 1MB, 2000 at 128MB.", nicBwIntervalNs);
+    cmd.AddValue("correctness", "Run the collective correctness check (off by default: it allocates every rank's expected output)", correctness);
     cmd.AddValue("checkLog", "Correctness-check logging: silent | minimal | verbose", checkLog);
     cmd.AddValue("maxMismatches", "Mismatch lines to print before giving up (minimal mode)", maxMismatches);
     cmd.AddValue("protoChunkBytes", "Pipelining granularity in bytes; 0 disables pipelining", protoChunkBytes);
@@ -1426,7 +1431,7 @@ int main(int argc, char *argv[]) {
 
     constexpr DataType::Type dtype = DataType::INT32;
     const uint64_t INPUT_BYTES = inputBytes;
-    bool CORRECTNESS_CHECK = false;
+    const bool CORRECTNESS_CHECK = correctness;
 
     AlgoTopology topo(gpunodes, regswtches);
     AlgoParseResult result = topo.ParseAlgoXml(XML_ALGO.c_str());
