@@ -311,6 +311,20 @@ uint32_t RdmaHw::GetNicIdxOfQp(Ptr<RdmaQueuePair> qp){
 	// querying the wrong table hits an empty vector and asserts. rdma-fabric-helper.cc's
 	// Build() already documents GPUsPerServer as a perf hint, not a routing-correctness input.
 	uint32_t dip = qp->dip.Get();
+	// A NIC the schedule dictates onto the fabric toward a GPU behind the same NVSwitch (a
+	// ForestColl tree edge gpu -> ib -> gpu inside one box, or a leg of an in-switch reduction
+	// whose contributor shares the receiver's NVSwitch) is taken as asked when it is also a
+	// shortest-path fabric next hop. NicCandidates prefers the NVSwitch for such a pair, so
+	// without this the qp silently went over NVLink: the switch holding the reduction never saw
+	// that contributor and the receiver took its raw stream as the summed one.
+	if (qp->m_requestedNicIdx != RdmaQueuePair::NIC_UNPINNED){
+		auto net = m_rtTable.find(dip);
+		if (net != m_rtTable.end()
+				&& std::find(net->second.begin(), net->second.end(), (int) qp->m_requestedNicIdx) != net->second.end()){
+			qp->m_pinnedNicIdx = qp->m_requestedNicIdx;
+			return qp->m_pinnedNicIdx;
+		}
+	}
 	qp->m_pinnedNicIdx = ResolveNic(qp, NicCandidates(dip));
 	return qp->m_pinnedNicIdx;
 }
