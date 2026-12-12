@@ -1306,6 +1306,11 @@ def main():
         :param target_path: path to the executable to run
         :return: target_path without the overlapping parts
         """
+        # The usual case: the target is under the output directory, so drop exactly that prefix. The
+        # loop below drops any leading name that occurs anywhere in base_path, so in a tree under
+        # e.g. /orcd/scratch/ it also dropped the build's own scratch/ and no scratch program ran.
+        if target_path.startswith(base_path + os.sep):
+            return target_path[len(base_path) + 1:]
         target_path = target_path.split(os.sep)
         base_path = base_path.split(os.sep)
         while target_path[0] in base_path:
