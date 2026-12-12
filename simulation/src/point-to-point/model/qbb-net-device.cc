@@ -487,7 +487,12 @@ namespace ns3 {
 		// at this index. A plain switch's RDMA egress queue holds no qps at all, and a host may
 		// have fewer qps than priority classes, so GetQp(qIndex) would index out of bounds and
 		// return a null/garbage Ptr -- guard the lookup instead of dereferencing unconditionally.
-		if (m_node->GetNodeType() == 2 && qIndex < m_rdmaEQ->GetFlowCount()
+		// An NVSwitchNode that only forwards (a NIC or host bounce buffer modelled as a pcie node,
+		// e.g. syccl_a100_32gpu's NICs, testbed_3node's hosts) has an egress queue but no qp group:
+		// a PFC resume from the switch it feeds must not look for qps there, it just restarts the
+		// switch queue (DequeueAndTransmit's switch branch).
+		if (m_node->GetNodeType() == 2 && m_rdmaEQ != nullptr && m_rdmaEQ->m_qpGrp != nullptr
+			&& qIndex < m_rdmaEQ->GetFlowCount()
 			&& m_rdmaEQ->GetQp(qIndex)->nvls_enable == 1){
 			SwitchAsHostSend();
 		}else{
