@@ -571,6 +571,17 @@ namespace ns3 {
 			bool ConnectionCarriesFlowIds(int16_t peer, int16_t chan);
 			uint32_t GetFusedSendSlices() const { return m_fusedSendSlices; }
 			Time GetSendOverhead() const { return m_sendOverhead; }
+			// The overhead a message to `peer` pays: the per-peer table's entry when one is set
+			// (SetSendOverheadByPeer), else the SendOverhead attribute. Multicast sends (no single
+			// peer) take the attribute.
+			Time GetSendOverhead(int16_t peer) const {
+				return (peer >= 0 && (size_t) peer < m_sendOverheadByPeer.size()) ? m_sendOverheadByPeer[peer] : m_sendOverhead;
+			}
+			// Per-destination send overhead, indexed by peer rank, replacing the SendOverhead
+			// attribute for unicast messages: for a fabric whose measured per-transfer latency
+			// depends on the path (e.g. syccl_a100_32gpu: NVLink, same leaf, across the spine).
+			// Empty (the default) leaves the attribute in force for every peer.
+			void SetSendOverheadByPeer(const std::vector<Time>& byPeer) { m_sendOverheadByPeer = byPeer; }
 			uint32_t GetSendCredits() const { return m_sendCredits; }
 			Time GetCreditPostDelay() const { return m_creditPostDelay; }
 			Time GetP2pCreditDelay() const { return m_p2pCreditDelay; }
@@ -700,6 +711,8 @@ namespace ns3 {
 			// per-message staging cost that would otherwise sit on the GPU-host link as a delay,
 			// where every packet and every ACK would pay it.
 			Time m_sendOverhead = Seconds(0);
+			// SetSendOverheadByPeer's table (empty: the attribute applies to every peer).
+			std::vector<Time> m_sendOverheadByPeer;
 			// SendCredits / CreditPostDelay / P2pCreditDelay attributes: how many ops each
 			// connection lane may have outstanding before its receiver has consumed them, and how
 			// long after the receiver consumes one it posts the credit (RDMA: a message on its

@@ -892,14 +892,15 @@ namespace ns3 {
 		}
 	}
 
-	// The per-message send overhead (SendOverhead attribute) is charged here, the one place every
+	// The per-message send overhead (SendOverhead attribute, or the per-peer table that replaces
+	// it; CollectivesApplication::GetSendOverhead(peer)) is charged here, the one place every
 	// RDMA message passes: the message reaches its qp that long after the send was posted. The
 	// send step still completes on posting (SendRdma), so a threadblock posts its next send at
 	// once and messages posted together wait out the overhead concurrently, as the hardware's
 	// staging and proxy work does; nothing but data messages pays it, ACKs included. Messages
 	// posted in order reach a qp in order: same delay, and same-time events run FIFO.
 	void MscclChannel::PushLaneMessage(Ptr<RdmaQueuePair> qp, uint32_t bytes, uint8_t* srcDataPtr, uint32_t mscclFlowId, DataRate paceRate, int16_t bid, int16_t sid, uint32_t iter, int16_t sendpeer, uint32_t nElems, uint32_t creditCost, bool deferWake){
-		const Time overhead = m_app->GetSendOverhead();
+		const Time overhead = m_app->GetSendOverhead(sendpeer);
 		if (overhead.IsStrictlyPositive()){
 			// A later event, so the wake-up no longer runs inside RdmaHw's receive callback and
 			// needs no deferral of its own.

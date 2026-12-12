@@ -318,6 +318,13 @@ struct Options {
     // value means "let the scratch derive it", and the scratch must resolve it before Run (see
     // testbed_3node.cc, which moves the host-staging latency off the GPU-host links into it).
     int64_t sendOverheadNs = 0;
+    // Per-path send overhead, replacing sendOverheadNs for unicast messages: n x n, row-major,
+    // [src * n + dst] in ns, where n is the GPU count and src/dst are GPU node ids (= ranks in
+    // these programs). Empty (the default) leaves sendOverheadNs in force. Set by a scratch whose
+    // measured per-transfer latency depends on the path (syccl_a100_32gpu.cc), never from the
+    // command line.
+    std::vector<int64_t> sendOverheadByPeerNs;
+    std::string sendOverheadNote;   // one line describing the table, for the run's log
     // Receiver credits per connection lane (CollectivesApplication's SendCredits): the MSCCL
     // kernel's FIFO holds 2 ops. How long after the receiver consumes an op it posts the credit
     // over RDMA (CreditPostDelay; the 64-byte message's trip back is simulated), and how long a
@@ -563,6 +570,24 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
         }
     }
     ApplicationContainer apps = app_helper.Install<GPU>(topo);
+    if (!opt.sendOverheadByPeerNs.empty()) {
+        const uint32_t n = gpunodes.GetN();
+        if (opt.sendOverheadByPeerNs.size() != (size_t) n * n)
+            NS_FATAL_ERROR("sendOverheadByPeerNs has " << opt.sendOverheadByPeerNs.size() << " entries for "
+                << n << " GPUs; it must be n x n.");
+        for (uint32_t i = 0; i < apps.GetN(); ++i) {
+            Ptr<CollectivesApplication> app = DynamicCast<CollectivesApplication>(apps.Get(i));
+            const uint32_t src = app->GetNode()->GetId();
+            if (src >= n) NS_FATAL_ERROR("GPU node id " << src << " is not below the GPU count " << n);
+            std::vector<Time> row(n);
+            for (uint32_t d = 0; d < n; ++d) {
+                const int64_t v = opt.sendOverheadByPeerNs[(size_t) src * n + d];
+                if (v < 0) NS_FATAL_ERROR("sendOverheadByPeerNs[" << src << "][" << d << "] = " << v << " < 0");
+                row[d] = NanoSeconds(v);
+            }
+            app->SetSendOverheadByPeer(row);
+        }
+    }
 
     // The ctor's `verbose` flag only seeds the log mode; SetLogMode below is what governs.
     CollectiveTester tester(apps, false, logtxt);
@@ -729,8 +754,11 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
                                                      : "off (no header on the wire, plain ECMP)") << std::endl;
     std::cout << "Network deps (netdepid/netdeps): " << (opt.netDeps ? "honored" : "skipped") << std::endl;
     std::cout << "Remote deps (remotedep/remotenotify): " << (opt.remoteDeps ? "honored" : "skipped") << std::endl;
-    std::cout << "Send overhead: " << opt.sendOverheadNs << " ns per message"
-              << (opt.sendOverheadNs ? " (on posting, before the NIC; ACKs exempt)" : " (none)") << std::endl;
+    if (!opt.sendOverheadByPeerNs.empty())
+        std::cout << "Send overhead: per path (on posting, before the NIC; ACKs exempt): " << opt.sendOverheadNote << std::endl;
+    else
+        std::cout << "Send overhead: " << opt.sendOverheadNs << " ns per message"
+                  << (opt.sendOverheadNs ? " (on posting, before the NIC; ACKs exempt)" : " (none)") << std::endl;
     if (opt.sendCredits)
         std::cout << "Send credits: " << opt.sendCredits << " ops per connection lane; RDMA credit posted "
                   << opt.creditPostNs << " ns after the receiver consumes an op (64 B, data class), direct-link "

@@ -12,10 +12,21 @@
 //     experiments/scripts/sim/gen_scratch.py \
 //         experiments/topologies/syccl_a100_32gpu.topo  scratch/syccl_a100_32gpu.cc
 //
-// LATENCY. The link delays are SyCCL's measured end-to-end values (a100_link_specs: NVLink 13.5
-// us, leaf 25.5 us, spine 26.5 us, GPU-NIC 0), which include software, and here every packet and
-// ack pays them as wire delay. SyCCL's harness uses them above a 1 MiB per-GPU chunk and smaller
-// ones at or below it (4.5 / 3 / 3 us); this program has the large ones only. See the .topo.
+// LATENCY. The .topo's link delays are SyCCL's measured per-link latencies (a100_link_specs:
+// NVLink 13.5 us, leaf 25.5 us, spine 26.5 us, GPU-NIC 0), which include software. Left on the
+// links, every packet, ack and credit would pay them. As testbed_3node.cc does with its
+// host-staging latency, this program moves them off the wire (see after the generated topology):
+// every link gets --wireNs of delay (700 ns, the other topologies' value), and each message pays
+// the rest once, as a per-path send overhead on posting, acks and credits exempt:
+//     overhead(src, dst) = SyCCL's latency for the path - the path's wire delay
+// SyCCL's model (PerfModel Link::communication_delay) charges each link's latency on every hop,
+// so the path's latency is the sum over its links: GPU-NVSwitch-GPU 2 x nvlink; same leaf
+// 2 x (gpu-nic + leaf); across the spine 2 x (gpu-nic + leaf + spine). With the large specs:
+// 27, 51, 104 us, overheads 25.6, 48.2, 99.8 us. SyCCL's harness uses its small specs (nvlink
+// 4.5, leaf 3, spine 3 us: 9, 6, 12 us per path; overheads 7.6, 3.2, 7.8 us) when the per-GPU
+// chunk C is 1 MiB or less (ConfigGen.CS_THRES); --sycclLatency=auto (the default) does the
+// same, from --coll and --inputBytes. --sycclLatency=large|small forces one; =off keeps the
+// .topo's delays on the wires, as before 2026-12-01; =wire moves them and charges nothing.
 //
 // Ranks: GPU g of host s is rank 8s + g, the .topo's GPU order and SyCCL's own (h * G + j).
 // leaf0, leaf1 and spine are regswtches 0, 1 and 2 (a switch JSON's switch_id_map).
@@ -34,6 +45,10 @@
 
 #include "mini_harness.h"
 
+#include <map>
+#include <set>
+#include <sstream>
+
 using namespace ns3;
 
 int main(int argc, char *argv[]) {
@@ -48,8 +63,12 @@ int main(int argc, char *argv[]) {
     // steps per iteration, 2 MiB. A runtime property, not a fabric one, so it holds here too
     // (SyCCL's hardware runs were on MSCCL). --protoChunkBytes overrides it.
     opt.protoChunkBytes = 2u << 20;
+    std::string sycclLatency = "auto";
+    int64_t wireNs = 700;
     CommandLine cmd;
     opt.AddTo(cmd);
+    cmd.AddValue("sycclLatency", "SyCCL's measured latency: auto (small specs at a chunk <= 1 MiB, else large) | large | small | off (on the wires, the .topo's delays) | wire (moved off, charged nowhere)", sycclLatency);
+    cmd.AddValue("wireNs", "Link delay in ns once SyCCL's latency is moved off the wires", wireNs);
     cmd.Parse(argc, argv);
     opt.Validate();
 
@@ -173,6 +192,80 @@ int main(int argc, char *argv[]) {
     NetDeviceContainer devs3_80 = link_helper3.Install(regswtches.Get(0), regswtches.Get(2));
     NetDeviceContainer devs3_81 = link_helper3.Install(regswtches.Get(1), regswtches.Get(2));
     // ---- end generated topology ----
+
+    // SyCCL's latency, moved off the wires into a per-path send overhead (see the header).
+    if (sycclLatency != "auto" && sycclLatency != "large" && sycclLatency != "small"
+        && sycclLatency != "off" && sycclLatency != "wire")
+        NS_FATAL_ERROR("--sycclLatency=" << sycclLatency << ": auto, large, small, off or wire");
+    if (sycclLatency != "off") {
+        const uint32_t n = gpunodes.GetN();
+        const uint64_t C = opt.coll == "allgather" ? opt.inputBytes : opt.inputBytes / n;
+        const bool small = sycclLatency == "small" || (sycclLatency == "auto" && C <= (1u << 20));
+        // The .topo's delays are SyCCL's large specs. Read them per link class before replacing
+        // them, and check they are what this program's comment says.
+        std::set<Ptr<Channel>> seen;
+        std::map<std::string, std::set<int64_t>> largeNs;   // class -> delays seen
+        auto cls = [&](Ptr<Node> a, Ptr<Node> b) -> std::string {
+            const bool ga = a->GetId() < n, gb = b->GetId() < n;
+            const bool sa = DynamicCast<SwitchNode>(a) != nullptr, sb = DynamicCast<SwitchNode>(b) != nullptr;
+            if (sa && sb) return "spine";
+            if (sa || sb) return "leaf";
+            if (ga || gb) {  // GPU to an NVSwitchNode: the host NVSwitch or a NIC (pcie)
+                Ptr<Node> o = ga ? b : a;
+                for (uint32_t d = 0; d < o->GetNDevices(); ++d) {
+                    Ptr<QbbNetDevice> dev = DynamicCast<QbbNetDevice>(o->GetDevice(d));
+                    if (!dev) continue;
+                    Ptr<QbbChannel> ch = DynamicCast<QbbChannel>(dev->GetChannel());
+                    Ptr<NetDevice> p = (ch->GetDevice(0) == dev) ? ch->GetDevice(1) : ch->GetDevice(0);
+                    if (DynamicCast<SwitchNode>(p->GetNode())) return "nic";   // a NIC faces a leaf
+                }
+                return "nvlink";
+            }
+            return "other";
+        };
+        NodeContainer all(gpunodes, regswtches, nvswtches);
+        for (uint32_t i = 0; i < all.GetN(); ++i) {
+            Ptr<Node> node = all.Get(i);
+            for (uint32_t d = 0; d < node->GetNDevices(); ++d) {
+                Ptr<QbbNetDevice> dev = DynamicCast<QbbNetDevice>(node->GetDevice(d));
+                if (!dev) continue;
+                Ptr<QbbChannel> ch = DynamicCast<QbbChannel>(dev->GetChannel());
+                if (!ch || !seen.insert(ch).second) continue;
+                Ptr<NetDevice> p = (ch->GetDevice(0) == dev) ? ch->GetDevice(1) : ch->GetDevice(0);
+                largeNs[cls(node, p->GetNode())].insert(ch->GetDelay().GetNanoSeconds());
+                ch->SetAttribute("Delay", TimeValue(NanoSeconds(wireNs)));
+            }
+        }
+        const std::map<std::string, int64_t> wantLarge = {{"nvlink", 13500}, {"nic", 0}, {"leaf", 25500}, {"spine", 26500}};
+        for (const auto& [k, v] : largeNs) {
+            auto w = wantLarge.find(k);
+            if (w == wantLarge.end() || v.size() != 1 || *v.begin() != w->second)
+                NS_FATAL_ERROR("link class " << k << ": the .topo's delays are not SyCCL's large spec ("
+                    << (w == wantLarge.end() ? -1 : w->second) << " ns); regenerate from syccl_a100_32gpu.topo");
+        }
+        // SyCCL's small specs (config_gen.py a100_link_specs_small), per link, in ns.
+        const std::map<std::string, int64_t> smallSpec = {{"nvlink", 4500}, {"nic", 0}, {"leaf", 3000}, {"spine", 3000}};
+        const std::map<std::string, int64_t>& L = small ? smallSpec : wantLarge;
+        const int64_t intra = 2 * L.at("nvlink");
+        const int64_t leaf = 2 * (L.at("nic") + L.at("leaf"));
+        const int64_t spine = 2 * (L.at("nic") + L.at("leaf") + L.at("spine"));
+        auto over = [&](int64_t lat, int links) {
+            return sycclLatency == "wire" ? int64_t(0) : std::max<int64_t>(0, lat - links * wireNs);
+        };
+        opt.sendOverheadByPeerNs.assign((size_t) n * n, 0);
+        for (uint32_t a = 0; a < n; ++a)
+            for (uint32_t b = 0; b < n; ++b) {
+                if (a == b) continue;
+                const int64_t v = a / 8 == b / 8 ? over(intra, 2) : (a / 16 == b / 16 ? over(leaf, 4) : over(spine, 6));
+                opt.sendOverheadByPeerNs[(size_t) a * n + b] = v;
+            }
+        std::ostringstream note;
+        note << "SyCCL " << (sycclLatency == "wire" ? "latency dropped" : (small ? "small" : "large")) << " specs"
+             << (sycclLatency == "auto" ? (small ? " (auto: C <= 1 MiB)" : " (auto: C > 1 MiB)") : "")
+             << ", links " << wireNs << " ns; same host " << over(intra, 2) << " ns, same leaf " << over(leaf, 4)
+             << " ns, across the spine " << over(spine, 6) << " ns";
+        opt.sendOverheadNote = note.str();
+    }
 
     opt.mtu = kTopoMtu;
     opt.SetRdmaDefaults();
