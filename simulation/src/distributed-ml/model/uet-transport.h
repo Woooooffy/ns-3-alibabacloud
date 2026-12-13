@@ -18,9 +18,10 @@ namespace ns3 {
 	// Switches, links, speeds and delays are read off the ns-3 nodes already built, whatever their
 	// shape, so both transports run on the same topology. The ns-3 switches then carry nothing.
 	//
-	// A port of this network is a link from a GPU to a SwitchNode, or from a NIC (an NVSwitchNode
-	// between GPUs and a SwitchNode) that all its GPUs share. Such a NIC's own links to its GPUs are
-	// not simulated: they must be no slower than its port, and their delay is added to the port's.
+	// A GPU's links to SwitchNodes are the ports of its NIC: one, or one for each plane of the
+	// network. A connection sprays its packets over all of them. An NVSwitchNode between GPUs and
+	// SwitchNodes is a NIC that those GPUs share. Its own links to the GPUs are not simulated: they
+	// must be no slower than its ports together, and their delay is added to the ports'.
 	//
 	// Traffic inside a server stays in ns-3: see CollectivesApplication::UsesUet.
 	class UetTransport : public SimpleRefCount<UetTransport>{
@@ -31,7 +32,7 @@ namespace ns3 {
 			};
 
 			// Stops the run, saying why, if the network cannot be simulated: every GPU in `gpus` needs
-			// one port, and all ports one speed.
+			// one NIC, all NICs the same number of ports, and all ports one speed.
 			UetTransport(const NodeContainer& gpus, const Config& config);
 
 			// A connection from one GPU to another, sending at most `maxMsgsInFlight` messages at
@@ -46,7 +47,7 @@ namespace ns3 {
 		private:
 			uet::FabricSpec ReadTopology(const NodeContainer& gpus);
 
-			std::map<uint32_t, uint32_t> m_portOf; // GPU node id -> its port's host number in m_spec
+			std::map<uint32_t, uint32_t> m_nicOf; // GPU node id -> its NIC's host number in m_spec
 			uet::FabricSpec m_spec;
 			UetSimulatorClock m_clock;
 			std::unique_ptr<uet::UetNetwork> m_net;

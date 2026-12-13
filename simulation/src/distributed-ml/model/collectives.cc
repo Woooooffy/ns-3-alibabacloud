@@ -654,7 +654,7 @@ namespace ns3 {
 			DynamicCast<CollectivesApplication>(peerNode->GetApplication(0));
 		MscclChannel* peerChan = peerApp->GetChannel(m_id);
 		const int16_t myId = static_cast<int16_t>(m_app->GetNode()->GetId());
-		const uint8_t lane = 0; // UetTransport gives every GPU one port
+		const uint8_t lane = 0; // see GetRdmaLaneCount
 
 		Ptr<FabricConnection> conn = uet->Connect(m_app->GetNode(), peerNode,
 			m_app->GetRdmaDriver()->m_rdma->m_maxMsgsInFlight,
@@ -1590,7 +1590,9 @@ namespace ns3 {
 		// parsing the switch JSON rather than a mode -- and a pin on one end only would desync
 		// the lane counts. NicSelection is now a single mutually-exclusive choice made
 		// identically on every node, so the two can no longer overlap.
-		if (m_nicSelection == NIC_MERGED && IsRdmaPeer(peer)){
+		// A UET connection is one lane whatever the mode: its transport spreads each message over
+		// the NIC's ports by itself.
+		if (m_nicSelection == NIC_MERGED && IsRdmaPeer(peer) && !UsesUet(peer)){
 			Ptr<Node> peerNode = NodeList::GetNode(static_cast<uint32_t>(peer));
 			Ptr<CollectivesApplication> peerApp =
 				DynamicCast<CollectivesApplication>(peerNode->GetApplication(0));

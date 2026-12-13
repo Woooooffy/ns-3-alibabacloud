@@ -18,6 +18,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -92,9 +93,21 @@ FabricSpec::Check() const
     }
     for (uint32_t h = 0; h < hosts; ++h)
     {
-        if (cables[h] != 1)
+        if (cables[h] == 0 || cables[h] != cables[0])
         {
-            why << "host " << h << " has " << cables[h] << " links; one is supported";
+            why << "host " << h << " has " << cables[h] << " ports and host 0 has " << cables[0]
+                << "; all need the same number, at least one";
+            return why.str();
+        }
+    }
+    std::set<std::pair<uint32_t, uint32_t>> joined;
+    for (const Link& l : links)
+    {
+        if ((l.a < hosts || l.b < hosts) &&
+            !joined.emplace(std::min(l.a, l.b), std::max(l.a, l.b)).second)
+        {
+            why << "host " << std::min(l.a, l.b) << " has two ports on switch " << std::max(l.a, l.b)
+                << "; each must be on a switch of its own";
             return why.str();
         }
     }
@@ -369,11 +382,12 @@ UetNetwork::Impl::Conn::Conn(Impl& net,
       m_net(net)
 {
     // The order below is htsim_uec's (main_uec.cpp), which fixes the order of its random draws.
+    const uint32_t ports = net.m_fabric->GetPortsPerHost();
     m_src = std::make_unique<UecSrc>(nullptr,
                                      net.m_events,
                                      std::make_unique<UecMpMixed>(net.m_paths, false),
                                      *net.m_nics[src],
-                                     1);
+                                     ports);
     m_src->setFlowId(flow);
     m_pdc = std::make_unique<TrackedPdc>(net, m_src.get(), *this);
     // Sender-based congestion control only: the pull pacer each sink gets here stays idle.
@@ -383,19 +397,22 @@ UetNetwork::Impl::Conn::Conn(Impl& net,
                                        UecBasePacket::unquantize(UecSink::_credit_per_pull),
                                        net.m_events,
                                        *net.m_nics[dst],
-                                       1);
+                                       ports);
     m_sink->setFlowId(flow);
     m_src->initNscc(0, net.m_fabric->GetBaseRtt());
     m_src->setDst(dst);
     m_src->setName("Uec_" + std::to_string(src) + "_" + std::to_string(dst));
     m_sink->setSrc(src);
-    m_src->connectPort(0,
-                       *net.m_fabric->RouteIn(src),
-                       *net.m_fabric->RouteIn(dst),
-                       *m_sink,
-                       TRIGGER_START);
-    net.m_fabric->AddFlow(src, flow, m_src->getPort(0));
-    net.m_fabric->AddFlow(dst, flow, m_sink->getPort(0));
+    for (uint32_t p = 0; p < ports; ++p)
+    {
+        m_src->connectPort(p,
+                           *net.m_fabric->RouteIn(src, p),
+                           *net.m_fabric->RouteIn(dst, p),
+                           *m_sink,
+                           TRIGGER_START);
+        net.m_fabric->AddFlow(src, p, flow, m_src->getPort(p));
+        net.m_fabric->AddFlow(dst, p, flow, m_sink->getPort(p));
+    }
 }
 
 void
@@ -535,7 +552,8 @@ UetNetwork::Impl::Configure(const Config& config)
     UecSrc::initNsccParams(rtt, m_linkspeed, 0, -1, true);
     for (uint32_t h = 0; h < config.fabric.hosts; ++h)
     {
-        m_nics.push_back(std::make_unique<UecNIC>(h, m_events, m_linkspeed, 1));
+        m_nics.push_back(
+            std::make_unique<UecNIC>(h, m_events, m_linkspeed, m_fabric->GetPortsPerHost()));
     }
 }
 
@@ -551,10 +569,11 @@ UetNetwork::Impl::Connect(uint32_t src,
                                     std::to_string(dst) + " in a fabric of " +
                                     std::to_string(m_nics.size()) + " hosts");
     }
-    if (!m_fabric->HasRoute(src, dst))
+    if (!m_fabric->Joined(src, dst))
     {
-        throw std::invalid_argument("no path joins host " + std::to_string(src) + " and host " +
-                                    std::to_string(dst));
+        throw std::invalid_argument(
+            "no path joins host " + std::to_string(src) + " and host " + std::to_string(dst) +
+            (m_fabric->GetPortsPerHost() > 1 ? " on every plane" : ""));
     }
     HtsimState::Scope scope(m_state);
     const flowid_t flow = m_conns.size() + 1;

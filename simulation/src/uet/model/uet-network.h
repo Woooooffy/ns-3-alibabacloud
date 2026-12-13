@@ -9,7 +9,7 @@
 
 /**
  * Ultra Ethernet Transport (UET) fabric, simulated by the UEC's own uet-htsim
- * (third_party/uet-htsim, unmodified).
+ * (third_party/uet-htsim, with one fix: see README.md).
  *
  * htsim has its own event list and picosecond clock. UetNetwork slaves both to a host simulator
  * through HostClock: it asks to be woken at htsim's next event time, runs htsim up to the host's
@@ -59,7 +59,12 @@ struct FabricSpec
         uint64_t delayPs;
     };
 
-    uint32_t hosts = 0; //!< NICs, each with one port
+    /**
+     * NICs, all with the same number of ports: one link is one port. Several are for a network of
+     * several planes, with a port on each. A connection then sprays its packets over all of them
+     * (UE spec 1.1, 3.6.16.6.1), so every plane must join its two ends.
+     */
+    uint32_t hosts = 0;
     uint32_t switches = 0;
     std::vector<Link> links;
 
@@ -142,7 +147,7 @@ class UetNetwork
 
     /**
      * Open a connection between two different hosts. It lives as long as the network. Throws
-     * std::invalid_argument if no path joins them.
+     * std::invalid_argument if no path joins them, on every plane.
      *
      * \param prioritised switches forward its messages ahead of all others' data, in the class ACKs
      *        use, and never trim them. For small control messages. The host's NIC still gives it its

@@ -111,8 +111,30 @@ struct FatTree
     }
 };
 
+// Several copies of a network, with a port of every host on each.
+inline TestFabric
+Planes(const TestFabric& one, uint32_t planes)
+{
+    TestFabric t;
+    t.spec.hosts = one.spec.hosts;
+    t.spec.switches = planes * one.spec.switches;
+    for (uint32_t k = 0; k < planes; ++k)
+    {
+        auto in = [&](uint32_t node) {
+            return node < one.spec.hosts ? node : node + k * one.spec.switches;
+        };
+        for (const FabricSpec::Link& l : one.spec.links)
+        {
+            t.spec.links.push_back({in(l.a), in(l.b), l.bps, l.delayPs});
+        }
+    }
+    t.htsim = "# planes " + std::to_string(planes) + "\n" + one.htsim; // for uet_check.sh
+    return t;
+}
+
 // mini: mini_2gpu_2nic.topo, 8 hosts, 2 leaves, 2 spines, 100 Gbps, 2:1.
 // bundled: two tiers with parallel cables. threetier: three, 2:1 between pods.
+// dualmini, dual: two planes of mini and of bundled.
 // The rest htsim cannot build. pod: pod_tapered_256gpu.topo, where both top switches join every
 // spine of every pod, 8:1 between pods. uneven: nothing about it is symmetric.
 inline TestFabric
@@ -129,6 +151,14 @@ MakeFabric(const std::string& name)
     if (name == "threetier")
     {
         return FatTree{4, 4, 4, 2, 2, 2, 2, 400, {500, 700, 900}}.Build();
+    }
+    if (name == "dualmini")
+    {
+        return Planes(MakeFabric("mini"), 2);
+    }
+    if (name == "dual")
+    {
+        return Planes(MakeFabric("bundled"), 2);
     }
     TestFabric t;
     if (name == "pod")
@@ -218,6 +248,12 @@ class Flows : public Workload
     {
         const Pairs flows = {{0, 7}, {1, 5}, {2, 5}, {3, 6}, {4, 0}, {5, 0}, {6, 0}, {7, 1}};
         return std::make_unique<Flows>(8, flows, 8u << 20);
+    }
+
+    // One 16 MiB flow alone: how much of its ports a single connection fills.
+    static std::unique_ptr<Flows> Single()
+    {
+        return std::make_unique<Flows>(8, Pairs{{0, 7}}, 16u << 20);
     }
 
     // Every host of a pod sends 1 MiB to the same host of the next pod: 8:1 between them.

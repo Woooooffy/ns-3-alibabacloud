@@ -59,11 +59,17 @@ class HtsimFabric
      */
     void AddQueues(mem_b queue, mem_b ecnLow, mem_b ecnHigh);
 
-    bool HasRoute(uint32_t src, uint32_t dst) const;
-    /** From host's NIC into its switch. */
-    Route* RouteIn(uint32_t host);
-    /** Hand packets of flow that reach the switch of host to port. */
-    void AddFlow(uint32_t host, flowid_t flow, PacketSink* port);
+    uint32_t GetPortsPerHost() const
+    {
+        return m_ports[0].size();
+    }
+
+    /** Whether a packet from either host reaches the other whichever port it leaves by. */
+    bool Joined(uint32_t src, uint32_t dst) const;
+    /** From a port of host into its switch. A host's ports are in the order of their switches. */
+    Route* RouteIn(uint32_t host, uint32_t port);
+    /** Hand packets of flow that reach host through port to sink. */
+    void AddFlow(uint32_t host, uint32_t port, flowid_t flow, PacketSink* sink);
 
     /** Switches forward the packets of flow ahead of all others' data, and never trim or mark them. */
     void Prioritise(flowid_t flow);

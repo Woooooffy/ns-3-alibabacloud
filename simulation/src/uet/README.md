@@ -2,12 +2,12 @@
 
 This module lets ns-3 code send messages over Ultra Ethernet Transport (UET). The transport and the
 switches are not ours: they are the Ultra Ethernet Consortium's own simulator,
-[uet-htsim](https://github.com/ultraethernet/uet-htsim), used unmodified as a submodule. The module
+[uet-htsim](https://github.com/ultraethernet/uet-htsim), a submodule, with one fix (below). The module
 adds what a collective runtime needs on top: persistent connections, in-order delivery, payloads,
 credits, and a clock shared with ns-3.
 
-The collective layer (`src/distributed-ml`) runs schedules over it with `--transport=uet`, on any
-network where each GPU has one port.
+The collective layer (`src/distributed-ml`) runs schedules over it with `--transport=uet`, on networks
+of any shape, with one or several planes.
 
 ## Build and check
 
@@ -18,19 +18,20 @@ cd simulation
 scratch/uet_check.sh    # ends with ALL PASSED
 ```
 
-`uet_check.sh` builds `htsim_uec` from the submodule in a temporary directory, so it needs `cmake`
+`uet_check.sh` builds `htsim_uec` from the submodule in a temporary directory (without an assert that
+stops it on several planes, which it otherwise supports), so it needs `cmake`
 and `python3`. It makes these checks:
 
 | Case | What it checks |
 |---|---|
 | `incast` | 8 simultaneous flows with heavy trimming. Every flow must finish exactly as in `htsim_uec`, down to the congestion-control counters. |
-| `random`, three fat trees | Four flows from every host to random others, on two and three tiers, with parallel cables and 2:1 oversubscription. Must match exactly. |
+| `random`, five networks | Four flows from every host to random others, on two and three tiers, one and two planes, with parallel cables and 2:1 oversubscription. Must match exactly. |
 | `random`, `nextpod` on `pod` | The 256-GPU pod network as it is wired. `htsim_uec` cannot build it, so this checks only that everything arrives. |
 | `ring`, 1 ps clock | 160 messages, each sent when ns-3 sees the previous one complete. Must also match exactly. |
 | `ring`, 1 ns clock | The same at ns-3's normal resolution. The last finish must be within 0.5%. |
 | `collective` | NCCL's alltoall through the whole collective layer (`mini_2gpu_2nic --transport=uet`). Its 48 network flows must finish exactly as in `htsim_uec`. |
 | `control` | Small messages across a congested link, with and without priority. With it, none may wait behind a queue. |
-| `stress` | Random overlapping messages on 48 connections, on a regular and on a lopsided network. Every byte must arrive once, intact and in order, and the credit and in-flight limits must hold. |
+| `stress` | Random overlapping messages on 48 connections, on a regular, a lopsided and a two-plane network. Every byte must arrive once, intact and in order, and the credit and in-flight limits must hold. |
 
 The numbers differ between Linux and macOS because the C library's random generator does. That is
 why the script compares against a program built on the same machine, not against stored numbers.
@@ -41,11 +42,22 @@ why the script compares against a program built on the same machine, not against
 ./ns3 run "mini_2gpu_2nic --transport=uet --sched=p2p"     # NCCL's alltoall
 ./ns3 run "mini_2gpu_2nic --transport=uet"                 # our schedule
 ./ns3 run "mini_2gpu_2nic --transport=uet --netDeps=0"     # ... without its pacing dependences
+./ns3 run "rail_optimized_256gpu_dual_plane --transport=uet --netDeps=0 --qlenRows=0"
+
+scratch/sweep_dual_plane_features.py rail_optimized_256gpu_dual_plane --l2ack 1 \
+    --configs=p2p,all,uet-p2p,uet,uet-deps --uet-seeds 3 --start 64KB --end 1MB
 ```
+
+Programs built on `mini_harness.h` have the option, and so do `rail_optimized_256gpu_dual_plane` and
+`dual_plane_hetero`. To add it to another one, see `scratch/uet_options.h`.
 
 Only traffic between servers uses UET. GPUs on the same NVSwitch still talk over the ns-3 model, so the
 NVLink side is the same for both transports. The network is read off the ns-3 topology, whatever its
-shape, and no switch JSON is needed. GPUs that reach it through a shared NIC share that NIC's port.
+shape, and no switch JSON is needed. GPUs that reach it through a shared NIC share that NIC's ports.
+
+On a network of several planes, a GPU has a port on each, and every connection sprays its packets over
+all of them, as the UE specification describes (3.6.16.6.1). There is no choice of plane to make, so
+`--nicSel` does not apply.
 
 | Part of a run | Over UET |
 |---|---|
@@ -55,9 +67,9 @@ shape, and no switch JSON is needed. GPUs that reach it through a shared NIC sha
 | Switch multicast, in-switch reduction | The run stops with an error |
 | Switch queue, PFC and port traces, and the network side of `--nicBwInterval` | Empty. The report prints UET's own counters, and `--uetLog=1` keeps htsim's log |
 
-The run also stops, saying why, if a GPU has several ports (network planes), if ports differ in speed,
-if a GPU reaches its NIC over a link slower than the NIC's port (`testbed_3node`), or if the schedule
-joins two GPUs that have no path between them. It only warns where paths of equal length differ in
+The run also stops, saying why, if NICs differ in their number of ports, if ports differ in speed,
+if a GPU reaches its NIC over a link slower than the NIC's ports (`testbed_3node`), or if the schedule
+joins two GPUs that have no path between them on every plane. It only warns where paths of equal length differ in
 speed or delay: UET's congestion control is designed for equal ones.
 
 The result depends on the random choice of paths. At 1 MB per GPU, the seed alone moves it by as
@@ -97,7 +109,7 @@ c->Send(bytes, buffer, [] { /* acknowledged, at the sender */ });
 Simulator::Run();
 ```
 
-- **`FabricSpec`** lists hosts (NIC ports), switches and cables. `Check()` says why a network cannot be
+- **`FabricSpec`** lists hosts (NICs), switches and cables. `Check()` says why a network cannot be
   simulated.
 - **`Connection`** is one-way and lives as long as the network. `Send` may be called at any time,
   including from a callback. The buffer is read as each packet first leaves the NIC and must stay
@@ -121,7 +133,20 @@ Only one `UetNetwork` can be created per process, because htsim keeps its state 
 - **`htsim_uec`'s defaults** for everything else: 4150-byte packets, 64 paths, trimming, and queues of
   one bandwidth-delay product.
 
+- **Several planes** the way `htsim_uec` sets them up. Its congestion window is sized for one port, at
+  1.5 times the bandwidth-delay product, so a connection that is alone on two ports fills only about
+  70% of them. A GPU with many connections at once is not limited by this.
+
 Not modelled: pinning a flow to a path, multicast, and in-network reduction.
+
+### The fix
+
+`src/uet/CMakeLists.txt` compiles a copy of htsim's `uec.cpp` with one condition added, and leaves the
+submodule alone. When a packet times out, `UecSrc::rtxTimerExpired` queues it for retransmission, which
+may send it at once, and then asks the NIC for a port to send it on. With one port the NIC is busy by
+then. With several it can offer an idle one, and the original code aborts because nothing is queued any
+more. The condition matters only there, so no run that worked before changes. If the submodule moves and
+the line is gone, configuring stops.
 
 ## Inside the engine
 

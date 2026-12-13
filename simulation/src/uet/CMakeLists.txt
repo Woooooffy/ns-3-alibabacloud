@@ -45,7 +45,6 @@ set(htsim_files
     tcp.cpp
     tcppacket.cpp
     trigger.cpp
-    uec.cpp
     uec_mp.cpp
     uec_pdcses.cpp
     uecpacket.cpp
@@ -54,6 +53,29 @@ set(htsim_sources)
 foreach(file ${htsim_files})
   list(APPEND htsim_sources ${htsim}/${file})
 endforeach()
+
+# One fix to the transport, in a copy: the submodule stays as it is. When a packet times out,
+# UecSrc::rtxTimerExpired queues it for retransmission, which may send it at once, and then asks the
+# NIC for a port to send it on. With one port the NIC is busy by then. With several it can offer an
+# idle one, and sendRtxPacket aborts because nothing is queued any more. The added condition is false
+# only there, so no run that worked before changes.
+set(uec_bug "bool bytes_sent = sendRtxPacket(*route);")
+set(uec_fix "bool bytes_sent = !_rtx_queue.empty() && sendRtxPacket(*route);")
+file(READ ${htsim}/uec.cpp uec_source)
+string(FIND "${uec_source}" "${uec_bug}" found)
+if(found EQUAL -1)
+  message(
+    FATAL_ERROR
+      "uet-htsim's uec.cpp has changed: see whether UecSrc::rtxTimerExpired still needs the fix in src/uet/CMakeLists.txt"
+  )
+endif()
+string(REPLACE "${uec_bug}" "${uec_fix}" uec_source "${uec_source}")
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/uec.cpp.new "${uec_source}")
+configure_file(
+  ${CMAKE_CURRENT_BINARY_DIR}/uec.cpp.new ${CMAKE_CURRENT_BINARY_DIR}/uec.cpp COPYONLY
+)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${htsim}/uec.cpp)
+list(APPEND htsim_sources ${CMAKE_CURRENT_BINARY_DIR}/uec.cpp)
 
 # An object library put inside the module's own shared library, rather than a static one linked to
 # it: htsim's state is in static variables, and a static library could be linked into a second

@@ -35,6 +35,8 @@
 #include "ns3/nvswitch-node.h"
 #include "ns3/custom-header.h"
 
+#include "uet_options.h"
+
 #include <sys/stat.h>
 #include <cstdio>
 #include <cstdint>
@@ -341,15 +343,7 @@ struct Options {
     // on the multicast connection (unicast keeps them), loss unrecoverable. --l2Ack=0 removes
     // acks everywhere, which makes the two identical -- that is the third, all-lossless point.
     std::string mcast = "agg";
-    // What carries traffic between servers. rdma: the ns-3 RoCE model. uet: Ultra Ethernet, simulated
-    // by uet-htsim on the same topology (src/uet/README.md); NVLink stays in ns-3. UET sprays packets
-    // over every path and paces them itself, so the schedule's flow ids, NIC choices and rates do not
-    // apply, and --l2Ack, --ackEveryNPkts and --rateTargeting act on NVLink traffic only. What still
-    // applies: the schedule's order and dependences (--netDeps, --remoteDeps), --sendCredits,
-    // --maxMsgsInFlight and the pipelining options.
-    std::string transport = "rdma";
-    uint32_t uetSeed = 13;  // of UET's packet spraying
-    bool uetLog = false;    // keep htsim's own log in logs/uet_htsim_<label>.log
+    UetOptions uet; // --transport=uet
     // Debug: drop one copy of the multicast packet with this flow id and sequence number (byte
     // offset on its qp), once, on the last branch of the first switch that copies it. Exercises
     // NAK gating under agg and the loss report under ud. 4294967295 = off.
@@ -394,9 +388,7 @@ struct Options {
         cmd.AddValue("maxMsgsInFlight", "Messages a qp may have in flight at once", maxMsgsInFlight);
         cmd.AddValue("l2Ack", "Ack mode: 0 = no-ack (sender self-acknowledges at send completion), nonzero = acks on", l2AckInterval);
         cmd.AddValue("ackEveryNPkts", "Mid-message ack coalescing in packets; message-closing packets are acked regardless (0 = only those)", ackEveryNPkts);
-        cmd.AddValue("transport", "Between servers: rdma (the ns-3 RoCE model) | uet (Ultra Ethernet, simulated by uet-htsim; flow ids, NIC choices and rates do not apply)", transport);
-        cmd.AddValue("uetSeed", "With --transport=uet: seed of the packet spraying", uetSeed);
-        cmd.AddValue("uetLog", "With --transport=uet: keep htsim's own log in logs/uet_htsim_<label>.log", uetLog);
+        uet.AddTo(cmd);
         cmd.AddValue("mcast", "Switch-multicast reliability: agg (receivers ack, sender takes the minimum) | ud (no acks on multicast connections)", mcast);
         cmd.AddValue("dbgDropMcastFlow", "Debug: flow id of a multicast packet to drop once on one branch (4294967295 = off)", dbgDropMcastFlow);
         cmd.AddValue("dbgDropMcastSeq", "Debug: sequence number (byte offset on its qp) of that packet; not its qp's last packet", dbgDropMcastSeq);
@@ -427,12 +419,7 @@ struct Options {
             NS_FATAL_ERROR("Unknown --mcast value '" << mcast << "' (expected agg|ud).");
         if (checkLog != "silent" && checkLog != "minimal" && checkLog != "verbose")
             NS_FATAL_ERROR("Unknown --checkLog value '" << checkLog << "' (expected silent|minimal|verbose).");
-        if (transport != "rdma" && transport != "uet")
-            NS_FATAL_ERROR("Unknown --transport value '" << transport << "' (expected rdma|uet).");
-        if (transport == "uet") {
-            flowId = false;  // nothing would read them, and no switch JSON is needed
-            nicSel = "rr";   // one lane per connection; UetTransport gives each GPU one port
-        }
+        uet.Validate(flowId, nicSel);
         g_qlenRows = qlenRows;
     }
 
@@ -613,16 +600,7 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
         }
     }
 
-    Ptr<UetTransport> uetTransport;
-    if (opt.transport == "uet") {
-        UetTransport::Config uetConfig;
-        uetConfig.seed = opt.uetSeed;
-        if (opt.uetLog)
-            uetConfig.logPath = ns3::SystemPath::Append(LOG_DIR, "uet_htsim_" + opt.label + ".log");
-        uetTransport = Create<UetTransport>(gpunodes, uetConfig);
-        for (uint32_t i = 0; i < apps.GetN(); ++i)
-            DynamicCast<CollectivesApplication>(apps.Get(i))->SetUetTransport(uetTransport);
-    }
+    Ptr<UetTransport> uetTransport = opt.uet.Install(gpunodes, apps, LOG_DIR, opt.label);
 
     // The ctor's `verbose` flag only seeds the log mode; SetLogMode below is what governs.
     CollectiveTester tester(apps, false, logtxt);
@@ -783,8 +761,7 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
     std::cout << "Topology: " << opt.stem << " (" << opt.ranks << " GPUs, "
               << regswtches.GetN() << " switches, " << nvswtches.GetN() << " host switches)" << std::endl;
     if (uetTransport) {
-        std::cout << "Transport between servers: UET, simulated by uet-htsim (the schedule's flow ids, "
-                     "NIC choices and rates do not apply)" << std::endl;
+        UetOptions::PrintSetup();
     } else {
         std::cout << "NIC selection: " << (opt.nicSel == "schedule" ? "schedule-pinned (one qp per connection)"
             : (opt.nicSel == "merged" ? "merged NIC (one qp per NIC, message split across them)"
@@ -835,13 +812,9 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
               << " nanoseconds" << std::endl;
 
     if (uetTransport) {
-        // The ns-3 switches are idle: the traces above hold nothing, and a packet in them would mean
-        // a connection that should run over UET does not.
-        uint64_t strays = 0;
-        for (const auto& kv : g_portStats) strays += kv.second.dataBytes + kv.second.ctrlBytes;
-        if (strays > 0)
-            NS_FATAL_ERROR("BUG: " << strays << " bytes crossed ns-3's switches in a UET run.");
-        uetTransport->PrintReport(std::cout);
+        uint64_t crossed = 0;
+        for (const auto& kv : g_portStats) crossed += kv.second.dataBytes + kv.second.ctrlBytes;
+        UetOptions::PrintReport(uetTransport, crossed);
     } else {
         std::cout << "Switch port utilization: " << portPath << std::endl;
         std::cout << "Fabric end (last switch data dequeue): " << fabricEnd << " ns" << std::endl;

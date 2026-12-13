@@ -21,6 +21,8 @@
 #include "ns3/nvswitch-node.h"
 #include "ns3/custom-header.h"
 
+#include "uet_options.h"
+
 #include <sys/stat.h>
 #include <cstdio>
 #include <cstdint>
@@ -269,6 +271,8 @@ int main(int argc, char *argv[]) {
     // regardless, and 0 leaves only those. Inert when --l2Ack is 0.
     uint32_t ackEveryNPkts = 8;
 
+    UetOptions uet; // --transport=uet
+
     CommandLine cmd;
     cmd.AddValue("inputBytes", "Total input size in bytes", inputBytes);
     cmd.AddValue("label", "Suffix for the congestion-monitor output CSVs", label);
@@ -288,12 +292,14 @@ int main(int argc, char *argv[]) {
     cmd.AddValue("maxMsgsInFlight", "Messages a qp may have in flight at once", maxMsgsInFlight);
     cmd.AddValue("l2Ack", "Receiver ack interval in bytes (0 = no-ack mode, sender self-acknowledges at send completion)", l2AckInterval);
     cmd.AddValue("ackEveryNPkts", "Mid-message ack coalescing in packets (0 = only message-closing acks); ignored when --l2Ack is 0", ackEveryNPkts);
+    uet.AddTo(cmd);
     cmd.Parse(argc, argv);
 
     g_qlenRows = qlenRows;
 
     if (nicSel != "schedule" && nicSel != "merged" && nicSel != "rr")
         NS_FATAL_ERROR("Unknown --nicSel value '" << nicSel << "' (expected schedule|merged|rr).");
+    uet.Validate(flowId, nicSel);
     if (coll != "allgather" && coll != "alltoall")
         NS_FATAL_ERROR("Unknown --coll value '" << coll << "' (expected allgather|alltoall).");
 
@@ -880,6 +886,7 @@ int main(int argc, char *argv[]) {
     app_helper.SetAttribute("HonorNetDeps", BooleanValue(netDeps));
     app_helper.SetAttribute("HonorRemoteDeps", BooleanValue(remoteDeps));
     ApplicationContainer apps = app_helper.Install<GPU>(topo);
+    Ptr<UetTransport> uetTransport = uet.Install(gpunodes, apps, LOG_DIR, label);
 
     NS_LOG_INFO("Finished installing collective apps.");
 
@@ -1035,17 +1042,23 @@ int main(int argc, char *argv[]) {
         }
         fclose(portOut);
     }
-    std::cout << "NIC selection: " << (nicSel == "schedule" ? "schedule-pinned (one qp per connection)"
-        : (nicSel == "merged" ? "merged NIC (one qp per NIC, message split across them)"
-                              : "round-robin (one qp per connection)")) << std::endl;
-    std::cout << "Network flow ids: " << (flowId ? "on (custom headers + per-flow switch forwarding)"
-                                                 : "off (no header on the wire, plain ECMP)") << std::endl;
+    if (uetTransport) {
+        UetOptions::PrintSetup();
+    } else {
+        std::cout << "NIC selection: " << (nicSel == "schedule" ? "schedule-pinned (one qp per connection)"
+            : (nicSel == "merged" ? "merged NIC (one qp per NIC, message split across them)"
+                                  : "round-robin (one qp per connection)")) << std::endl;
+        std::cout << "Network flow ids: " << (flowId ? "on (custom headers + per-flow switch forwarding)"
+                                                     : "off (no header on the wire, plain ECMP)") << std::endl;
+    }
     std::cout << "Network deps (netdepid/netdeps): " << (netDeps ? "honored" : "skipped") << std::endl;
     std::cout << "Remote deps (remotedep/remotenotify): " << (remoteDeps ? "honored" : "skipped") << std::endl;
     std::cout << "Algorithm XML: " << XML_ALGO << std::endl;
-    std::cout << "Switch queue trace: " << (qlenRows ? qlenPath : std::string("(rows off)")) << std::endl;
-    std::cout << "Switch peak-queue summary: " << qmaxPath << std::endl;
-    std::cout << "Switch drop/PFC trace: " << eventPath << std::endl;
+    if (!uetTransport) {
+        std::cout << "Switch queue trace: " << (qlenRows ? qlenPath : std::string("(rows off)")) << std::endl;
+        std::cout << "Switch peak-queue summary: " << qmaxPath << std::endl;
+        std::cout << "Switch drop/PFC trace: " << eventPath << std::endl;
+    }
     // The collective's runtime is when its last step completed on any rank. Simulator::Now() is
     // the last event of any kind, which with --nicBwInterval is the sampler tick after the run
     // ended, so it overstates the runtime by up to one interval. Both are printed; the sweep
@@ -1066,21 +1079,27 @@ int main(int argc, char *argv[]) {
     std::cout << "Simulator end (last event of any kind): " << Simulator::Now().GetNanoSeconds()
               << " nanoseconds" << std::endl;
 
-    std::cout << "Switch port utilization: " << portPath << std::endl;
-    std::cout << "Fabric end (last switch data dequeue): " << fabricEnd << " ns" << std::endl;
-    if (!s2sBytes.empty()) {
-        uint64_t sum = 0, mx = 0, mn = UINT64_MAX;
-        for (uint64_t b : s2sBytes) { sum += b; mx = std::max(mx, b); mn = std::min(mn, b); }
-        const double mean = (double) sum / s2sBytes.size();
-        std::cout << "Switch-to-switch data bytes over " << s2sBytes.size() << " ports: min "
-                  << mn << " / mean " << (uint64_t) mean << " / max " << mx
-                  << " (max/mean " << (mean > 0 ? mx / mean : 0.0) << ")" << std::endl;
-    }
-    if (busiest.busyNs > 0) {
-        std::cout << "Busiest switch port: sw " << busiest.sw << " port " << busiest.port
-                  << " -> node " << busiest.peer << ", " << (uint64_t) busiest.busyNs
-                  << " ns of data at line rate (" << 100.0 * busiest.busyNs / fabricEnd
-                  << "% of fabric end)" << std::endl;
+    if (uetTransport) {
+        uint64_t crossed = 0;
+        for (const auto& kv : g_portStats) crossed += kv.second.dataBytes + kv.second.ctrlBytes;
+        UetOptions::PrintReport(uetTransport, crossed);
+    } else {
+        std::cout << "Switch port utilization: " << portPath << std::endl;
+        std::cout << "Fabric end (last switch data dequeue): " << fabricEnd << " ns" << std::endl;
+        if (!s2sBytes.empty()) {
+            uint64_t sum = 0, mx = 0, mn = UINT64_MAX;
+            for (uint64_t b : s2sBytes) { sum += b; mx = std::max(mx, b); mn = std::min(mn, b); }
+            const double mean = (double) sum / s2sBytes.size();
+            std::cout << "Switch-to-switch data bytes over " << s2sBytes.size() << " ports: min "
+                      << mn << " / mean " << (uint64_t) mean << " / max " << mx
+                      << " (max/mean " << (mean > 0 ? mx / mean : 0.0) << ")" << std::endl;
+        }
+        if (busiest.busyNs > 0) {
+            std::cout << "Busiest switch port: sw " << busiest.sw << " port " << busiest.port
+                      << " -> node " << busiest.peer << ", " << (uint64_t) busiest.busyNs
+                      << " ns of data at line rate (" << 100.0 * busiest.busyNs / fabricEnd
+                      << "% of fabric end)" << std::endl;
+        }
     }
 
     // How much of the traffic the switch JSON actually steered. A miss means a flow-id-carrying

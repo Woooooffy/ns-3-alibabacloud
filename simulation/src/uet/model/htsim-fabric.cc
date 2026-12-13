@@ -265,15 +265,20 @@ HtsimFabric::AddQueues(mem_b queue, mem_b ecnLow, mem_b ecnHigh)
 }
 
 bool
-HtsimFabric::HasRoute(uint32_t src, uint32_t dst) const
+HtsimFabric::Joined(uint32_t src, uint32_t dst) const
 {
-    return m_hops[dst][src] != UNREACHED;
+    auto reaches = [this](uint32_t from, uint32_t to) {
+        return std::all_of(m_ports[from].begin(), m_ports[from].end(), [&](const Port& p) {
+            return m_hops[to][p.to] != UNREACHED;
+        });
+    };
+    return reaches(src, dst) && reaches(dst, src);
 }
 
 Route*
-HtsimFabric::RouteIn(uint32_t host)
+HtsimFabric::RouteIn(uint32_t host, uint32_t port)
 {
-    const Port& p = m_ports[host][0];
+    const Port& p = m_ports[host][port];
     auto* route = new Route(); // held by htsim for the life of the connection
     route->push_back(p.queue);
     route->push_back(p.pipe);
@@ -282,9 +287,9 @@ HtsimFabric::RouteIn(uint32_t host)
 }
 
 void
-HtsimFabric::AddFlow(uint32_t host, flowid_t flow, PacketSink* port)
+HtsimFabric::AddFlow(uint32_t host, uint32_t port, flowid_t flow, PacketSink* sink)
 {
-    m_switches[m_ports[host][0].to - m_hosts]->AddFlow(host, flow, port);
+    m_switches[m_ports[host][port].to - m_hosts]->AddFlow(host, flow, sink);
 }
 
 void

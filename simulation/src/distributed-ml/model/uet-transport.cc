@@ -6,6 +6,8 @@
 #include "ns3/qbb-net-device.h"
 #include "ns3/switch-node.h"
 
+#include <algorithm>
+#include <numeric>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -61,65 +63,99 @@ namespace ns3 {
 	}
 
 	uet::FabricSpec UetTransport::ReadTopology(const NodeContainer& gpus){
-		struct NetworkPort{
-			LinkEnd link;       // into the network
-			uint64_t legPs = 0; // from the GPU to the NIC, if that is a node of its own
+		struct Nic{
+			std::vector<LinkEnd> ports;
+			uint64_t legPs = 0; // from a GPU to the NIC, if that is a node of its own
 		};
-		std::vector<NetworkPort> ports;
-		std::map<uint32_t, uint32_t> portOfNic; // NIC node id -> port
+		std::vector<Nic> nics;
+		std::map<uint32_t, uint32_t> sharedNic; // NIC node id -> number in nics
 		for (uint32_t g = 0; g < gpus.GetN(); ++g){
 			Ptr<Node> gpu = gpus.Get(g);
 			std::set<uint32_t> mine;
+			const std::vector<LinkEnd> direct = LinksToSwitches(gpu);
+			if (!direct.empty()){
+				mine.insert(static_cast<uint32_t>(nics.size()));
+				nics.push_back({direct, 0});
+			}
 			for (const LinkEnd& l : LinksOf(gpu)){
-				if (DynamicCast<SwitchNode>(l.to)){
-					mine.insert(static_cast<uint32_t>(ports.size()));
-					ports.push_back({l, 0});
-					continue;
-				}
 				if (!DynamicCast<NVSwitchNode>(l.to)) continue;
 				const std::vector<LinkEnd> up = LinksToSwitches(l.to);
 				if (up.empty()) continue; // an NVSwitch, not a NIC
-				if (up.size() > 1){
-					NS_FATAL_ERROR("UET: node " << l.to->GetId() << ", the NIC of GPU " << gpu->GetId() << ", has " << up.size()
-						<< " links into the network. Only one is supported.");
-				}
-				if (l.bps < up[0].bps){
+				uint64_t bps = 0;
+				for (const LinkEnd& p : up) bps += p.bps;
+				if (l.bps < bps){
 					NS_FATAL_ERROR("UET: GPU " << gpu->GetId() << " reaches its NIC (node " << l.to->GetId() << ") at " << l.bps / 1e9
-						<< " Gbps, slower than the NIC's port at " << up[0].bps / 1e9 << " Gbps. That link is not simulated over"
-						" UET, so the run would be too fast.");
+						<< " Gbps, slower than the NIC's " << up.size() << " port(s) at " << bps / 1e9 << " Gbps. That link is not"
+						" simulated over UET, so the run would be too fast.");
 				}
-				auto known = portOfNic.find(l.to->GetId());
-				if (known == portOfNic.end()){
-					known = portOfNic.emplace(l.to->GetId(), static_cast<uint32_t>(ports.size())).first;
-					ports.push_back({up[0], l.delayPs});
+				auto known = sharedNic.find(l.to->GetId());
+				if (known == sharedNic.end()){
+					known = sharedNic.emplace(l.to->GetId(), static_cast<uint32_t>(nics.size())).first;
+					nics.push_back({up, l.delayPs});
 				}
 				mine.insert(known->second);
 			}
 			if (mine.size() != 1){
-				NS_FATAL_ERROR("UET: GPU " << gpu->GetId() << " has " << mine.size() << " ports into the network. Each GPU needs"
-					" exactly one: several network planes are not supported yet.");
+				NS_FATAL_ERROR("UET: GPU " << gpu->GetId() << " has " << mine.size() << " NICs into the network. Each GPU needs"
+					" exactly one; it may have several ports.");
 			}
-			m_portOf[gpu->GetId()] = *mine.begin();
+			m_nicOf[gpu->GetId()] = *mine.begin();
 		}
 
-		// Number the switches tier by tier, outwards from the ports.
+		// Number the NICs leaf by leaf, as htsim_uec does, so that runs can be compared with it.
+		std::map<uint32_t, uint32_t> leafRank; // by the switch of a NIC's first port
+		for (const Nic& nic : nics) leafRank.emplace(nic.ports[0].to->GetId(), static_cast<uint32_t>(leafRank.size()));
+		std::vector<uint32_t> byLeaf(nics.size());
+		std::iota(byLeaf.begin(), byLeaf.end(), 0);
+		std::stable_sort(byLeaf.begin(), byLeaf.end(), [&](uint32_t a, uint32_t b){
+			return leafRank.at(nics[a].ports[0].to->GetId()) < leafRank.at(nics[b].ports[0].to->GetId());
+		});
+		std::vector<Nic> sorted;
+		std::vector<uint32_t> newNumber(nics.size());
+		for (uint32_t old : byLeaf){
+			newNumber[old] = static_cast<uint32_t>(sorted.size());
+			sorted.push_back(nics[old]);
+		}
+		nics = std::move(sorted);
+		for (auto& g : m_nicOf) g.second = newNumber[g.second];
+
+		// Number the switches plane by plane, and in a plane tier by tier, outwards from the NICs.
+		std::map<uint32_t, uint32_t> plane; // switch node id -> plane
+		uint32_t planes = 0;
+		for (const Nic& nic : nics){
+			for (const LinkEnd& p : nic.ports){
+				if (plane.count(p.to->GetId())) continue;
+				std::vector<Ptr<Node>> found{p.to};
+				plane[p.to->GetId()] = planes;
+				for (size_t i = 0; i < found.size(); ++i)
+					for (const LinkEnd& l : LinksToSwitches(found[i]))
+						if (plane.emplace(l.to->GetId(), planes).second) found.push_back(l.to);
+				++planes;
+			}
+		}
 		uet::FabricSpec spec;
-		spec.hosts = static_cast<uint32_t>(ports.size());
+		spec.hosts = static_cast<uint32_t>(nics.size());
 		std::map<uint32_t, uint32_t> number; // switch node id -> node number in spec
 		std::vector<Ptr<Node>> order;
 		auto add = [&](Ptr<Node> sw){
 			if (number.emplace(sw->GetId(), spec.hosts + static_cast<uint32_t>(order.size())).second) order.push_back(sw);
 		};
-		for (uint32_t p = 0; p < ports.size(); ++p){
-			add(ports[p].link.to);
-			spec.links.push_back({p, number.at(ports[p].link.to->GetId()), ports[p].link.bps, ports[p].link.delayPs + ports[p].legPs});
-		}
 		std::set<uint32_t> done; // channels between switches, each met from both ends
-		for (size_t i = 0; i < order.size(); ++i){
-			for (const LinkEnd& l : LinksToSwitches(order[i])){
-				add(l.to);
-				if (done.insert(l.channel).second)
-					spec.links.push_back({number.at(order[i]->GetId()), number.at(l.to->GetId()), l.bps, l.delayPs});
+		for (uint32_t k = 0; k < planes; ++k){
+			size_t next = order.size();
+			for (uint32_t n = 0; n < nics.size(); ++n){
+				for (const LinkEnd& p : nics[n].ports){
+					if (plane.at(p.to->GetId()) != k) continue;
+					add(p.to);
+					spec.links.push_back({n, number.at(p.to->GetId()), p.bps, p.delayPs + nics[n].legPs});
+				}
+			}
+			for (; next < order.size(); ++next){
+				for (const LinkEnd& l : LinksToSwitches(order[next])){
+					add(l.to);
+					if (done.insert(l.channel).second)
+						spec.links.push_back({number.at(order[next]->GetId()), number.at(l.to->GetId()), l.bps, l.delayPs});
+				}
 			}
 		}
 		spec.switches = static_cast<uint32_t>(order.size());
@@ -128,8 +164,8 @@ namespace ns3 {
 
 	Ptr<FabricConnection> UetTransport::Connect(Ptr<Node> src, Ptr<Node> dst, uint32_t maxMsgsInFlight,
 			uet::Connection::BytesCallback onBytes, bool prioritised){
-		const uint32_t from = m_portOf.at(src->GetId());
-		const uint32_t to = m_portOf.at(dst->GetId());
+		const uint32_t from = m_nicOf.at(src->GetId());
+		const uint32_t to = m_nicOf.at(dst->GetId());
 		uet::Connection* conn = nullptr;
 		try {
 			conn = m_net->Connect(from, to, std::move(onBytes), prioritised);
@@ -144,8 +180,10 @@ namespace ns3 {
 
 	void UetTransport::PrintReport(std::ostream& os) const {
 		const uet::TransportStats s = GetStats();
-		os << "UET fabric: " << m_spec.hosts << " ports, " << m_spec.switches << " switches, "
-			<< m_spec.links.size() - m_spec.hosts << " links between switches; base round trip "
+		size_t ports = 0;
+		for (const uet::FabricSpec::Link& l : m_spec.links) ports += l.a < m_spec.hosts;
+		os << "UET fabric: " << m_spec.hosts << " NICs with " << ports / m_spec.hosts << " port(s), " << m_spec.switches
+			<< " switches, " << m_spec.links.size() - ports << " links between switches; base round trip "
 			<< m_net->GetBaseRttPs() / 1000 << " ns; " << m_connections << " connections" << std::endl;
 		os << "UET packets: " << s.newPackets << " sent, " << s.retransmits << " retransmitted, " << s.nacks
 			<< " trimmed (NACKs), " << s.ecnMarked << " ECN-marked, " << s.outOfOrder << " arrived out of order, "

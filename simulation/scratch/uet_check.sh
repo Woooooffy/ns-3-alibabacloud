@@ -20,6 +20,15 @@ trap 'rm -rf "$work"; rm -f "$sim/scratch/logs/"*"$label"*' EXIT
 
 echo "building htsim_uec ..."
 cp -R "$sim/third_party/uet-htsim/htsim/sim" "$work/htsim" # its build writes into its sources
+# Its main() sets up several planes in full, but then stops at an assert whose own comment says it can be
+# removed "if all the planes have the same tiers", as they do here. Nothing else is touched.
+python3 - "$work/htsim/datacenter/main_uec.cpp" <<'PY'
+import re, sys
+source = open(sys.argv[1]).read()
+source, n = re.subn(r"(you can remove this check\." + '"' + r" << endl;\n\s*)assert\(false\);", r"\1", source)
+assert n == 1, "main_uec.cpp has changed: look for the multi-plane check"
+open(sys.argv[1], "w").write(source)
+PY
 cmake -S "$work/htsim" -B "$work/build" -DCMAKE_BUILD_TYPE=Release >"$work/cmake.log" 2>&1 &&
     cmake --build "$work/build" --target htsim_uec -j 8 >>"$work/cmake.log" 2>&1 ||
     { tail -20 "$work/cmake.log" >&2; exit 2; }
@@ -28,9 +37,11 @@ failed=0
 
 # against_stock <our htsim log> <exact|near>: runs $work/t.cm on $work/t.topo in htsim_uec and compares
 against_stock() {
+    local planes; planes="$(sed -n 's/^# planes //p' "$work/t.topo")"
     local gbps; gbps="$(awk '/Downlink_speed_Gbps/ {print $2; exit}' "$work/t.topo")"
     # in $work, because it leaves an idmap.txt where it runs
     (cd "$work" && build/datacenter/htsim_uec -sender_cc_only -linkspeed "$gbps"000 -end 100000 \
+        -planes "${planes:-1}" \
         -topo "$work/t.topo" -tm "$work/t.cm" -o "$work/htsim.dat") >"$work/stock.log" 2>&1
     python3 - "$work/stock.log" "$1" "$2" <<'PY' || failed=1
 import re, sys
@@ -66,7 +77,8 @@ compare() {
 }
 
 compare incast exact
-for fabric in mini bundled threetier; do
+compare single exact --fabric=dualmini
+for fabric in mini bundled threetier dualmini dual; do
     for seed in 1 2; do compare random exact --fabric=$fabric --seed=$seed; done
 done
 compare ring exact --ps=1
@@ -84,7 +96,7 @@ for limits in "--credits=0 --maxInFlight=0" "--credits=2 --maxInFlight=8" \
               "--credits=1 --maxInFlight=1" "--credits=0 --maxInFlight=3"; do
     for seed in 1 2 3 4; do
         # shellcheck disable=SC2086 # $limits is several options
-        for fabric in mini uneven; do
+        for fabric in mini uneven dualmini; do
             "$bin" --case=stress --seed=$seed $limits --fabric=$fabric || failed=1
         done
     done

@@ -166,6 +166,16 @@ CONFIGS = collections.OrderedDict([
     ("optccl-noRate",    dict(rate=0, netDeps=1, flowId=1, nicSel="schedule", remoteDeps=1, sched="optccl-feat")),
     ("optccl-noDeps",    dict(rate=1, netDeps=0, flowId=1, nicSel="schedule", remoteDeps=0, sched="optccl-feat")),
     ("optccl-noRoute",   dict(rate=1, netDeps=1, flowId=0, nicSel="merged", remoteDeps=1, sched="optccl-feat")),
+    # The same schedules over Ultra Ethernet instead of RDMA (--transport=uet, src/uet/README.md):
+    # what a transport that balances and paces traffic by itself does with them. Flow ids, NIC
+    # pins and rates have no meaning there and are off. uet-p2p against p2p is the transport alone;
+    # uet against uet-p2p is what our schedule is still worth over it; and flowId+nic or all against
+    # uet is what enforcing the schedule adds. uet-deps keeps the schedule's pacing dependences.
+    # UET picks paths at random, so use --uet-seeds and compare medians. Opt-in, and skipped on a
+    # program without --transport.
+    ("uet-p2p",    dict(rate=0, netDeps=0, flowId=0, nicSel="rr", remoteDeps=0, sched="p2p", transport="uet")),
+    ("uet",        dict(rate=0, netDeps=0, flowId=0, nicSel="rr", remoteDeps=0, transport="uet", optin=True)),
+    ("uet-deps",   dict(rate=0, netDeps=1, flowId=0, nicSel="rr", remoteDeps=1, transport="uet", optin=True)),
     # The remote pacing gates (remotedep/remotenotify) as their own knob, alone and subtracted
     # from the full set. Opt-in: only schedules that carry remote gates (2B and 2C today) can tell these
     # apart from baseline and all, so on everything else they would be duplicate runs. The
@@ -185,6 +195,9 @@ SYNC_SUFFIX = "+sync"
 # Run unless --configs says otherwise. Everything with a `sched` is a different schedule, not an
 # ablation of the sweep's own one, so it does not belong in the default ablation table.
 DEFAULT_CONFIGS = [n for n, f in CONFIGS.items() if not f.get("sched") and not f.get("optin")]
+
+# UET's path choices with the plain config names; --uet-seeds adds <config>@<seed> for the next ones.
+UET_SEED = 13
 
 # Constant across every run, per the sweep's terms.
 PROTO_CHUNK_BYTES = 2 * 1024 * 1024
@@ -408,16 +421,18 @@ class Program:
         their whole harness -- the CommandLine, the uint64_t --inputBytes, the L2AckInterval
         default -- in mini_harness.h, leaving only the generated topology in the .cc. Reading
         the .cc alone would therefore find no --inputBytes at all and refuse to sweep them.
-        One level deep is enough: these headers include only ns3/... umbrellas, which are not
-        local and hold nothing this scans for.
+        Headers those include in turn are followed too: --transport comes from uet_options.h,
+        through mini_harness.h.
         """
-        text = open(path, encoding="utf-8", errors="replace").read()
         here = os.path.dirname(path)
-        parts = [text]
-        for inc in re.findall(r'^\s*#include\s+"([^"/]+\.h)"', text, re.M):
-            hdr = os.path.join(here, inc)
-            if os.path.isfile(hdr):
-                parts.append(open(hdr, encoding="utf-8", errors="replace").read())
+        files = [path]
+        parts = []
+        for f in files:     # grows as headers are found
+            parts.append(open(f, encoding="utf-8", errors="replace").read())
+            for inc in re.findall(r'^\s*#include\s+"([^"/]+\.h)"', parts[-1], re.M):
+                hdr = os.path.join(here, inc)
+                if os.path.isfile(hdr) and hdr not in files:
+                    files.append(hdr)
         return "\n".join(parts)
 
     @staticmethod
@@ -550,6 +565,8 @@ def run_one(pair_bytes, name, flags, args, prog, no_build):
             # flag off is what selects the default solve.
             *([f"--sched={flags['sched']}"] if flags.get("sched") else []),
             *([f"--scenario={prog.scenario}"] if prog.scenario else []),
+            *([f"--transport={flags['transport']}", f"--uetSeed={flags.get('uetSeed', UET_SEED)}"]
+              if flags.get("transport") else []),
             f"--protoChunkBytes={PROTO_CHUNK_BYTES}",
             f"--syncBlocks={flags.get('syncBlocks', 0)}",
             f"--maxMsgsInFlight={MAX_MSGS_IN_FLIGHT}",
@@ -860,6 +877,9 @@ def main():
                     help="comma-separated subset of: " + ",".join(CONFIGS)
                          + f" (default: {','.join(DEFAULT_CONFIGS)}; the rest are opt-in "
                            "because they need a schedule variant the program may not have)")
+    ap.add_argument("--uet-seeds", type=int, default=1, metavar="N",
+                    help="run each UET config N times with different path choices (default 1): the "
+                         f"extra runs are rows of their own, named <config>@{UET_SEED + 1} and so on")
     ap.add_argument("--ranks", type=int,
                     help="GPUs in the topology (default: read from the source)")
     ap.add_argument("--host-tx-gbps", type=float,
@@ -902,9 +922,20 @@ def main():
     ap.add_argument("--tables-only", action="store_true", help="reprint tables from results.csv")
     args = ap.parse_args()
 
-    for n in args.configs.split(","):
+    names = args.configs.split(",")
+    for n in names:
         if n not in CONFIGS:
             raise SystemExit(f"unknown config {n!r}; pick from {','.join(CONFIGS)}")
+    # Each seed is a config of its own from here on, next to its first run in every table.
+    configs = collections.OrderedDict()
+    for n, flags in CONFIGS.items():
+        configs[n] = flags
+        for seed in range(UET_SEED + 1, UET_SEED + args.uet_seeds):
+            if flags.get("transport"):
+                configs[f"{n}@{seed}"] = dict(flags, uetSeed=seed)
+    CONFIGS.clear()
+    CONFIGS.update(configs)
+    args.configs = ",".join(c for n in names for c in CONFIGS if c.split("@")[0] == n)
     if args.start > args.end:
         raise SystemExit("--start is larger than --end")
     # A step of 1 or less never advances past --start, so the size loop would not terminate.
@@ -1053,6 +1084,14 @@ def sweep_one(prog, args):
             print(f"{fmt_size(s)}/pair -> --inputBytes={s * prog.pair_ranks}")
             for name, flags in selected.items():
                 sched = flags.get("sched")
+                if flags.get("transport") and "transport" not in prog.flags:
+                    # Dropping the flag would run RDMA under a UET name.
+                    if name not in skipped_sched:
+                        print(f"  [{name:8s}] SKIPPED: {prog.name} declares no --transport", flush=True)
+                        sys.stderr.write(f"WARNING: {prog.name} has no --transport (see uet_options.h); "
+                                         f"its `{name}` column will be absent from the tables.\n")
+                        skipped_sched.add(name)
+                    continue
                 if sched and not ("sched" in prog.flags and prog.has_sched(sched, args.coll)):
                     if name not in skipped_sched:
                         # A warning, not a note: asking for `milp` and silently getting a table

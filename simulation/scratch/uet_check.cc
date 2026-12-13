@@ -1,7 +1,8 @@
 // Runs the UET engine (src/uet) from ns-3's event loop, without the collective layer. uet_check.sh
-// runs every case and compares the first three with htsim_uec, the UEC's own program.
+// runs every case and compares the first four with htsim_uec, the UEC's own program.
 //
 //   --case=incast   8 simultaneous 8 MiB flows; must match htsim_uec exactly
+//   --case=single   one 16 MiB flow alone; must match exactly too
 //   --case=random   4 flows from every host to random others, on --fabric; must match exactly too
 //   --case=nextpod  every host to the next pod of --fabric=pod, through its 8:1 top tier
 //   --case=ring     160 messages, each sent when ns-3 sees the previous one complete; must match
@@ -33,14 +34,14 @@ main(int argc, char* argv[])
     bool prioritised = false;
     std::string fabric = "mini";
     CommandLine cmd;
-    cmd.AddValue("case", "incast | random | nextpod | ring | stress | control", which);
+    cmd.AddValue("case", "incast | single | random | nextpod | ring | stress | control", which);
     cmd.AddValue("log", "Write uet-htsim's own output here", log);
     cmd.AddValue("writeTopo", "Write the fabric here as an htsim topology file", topo);
     cmd.AddValue("writeTraffic", "Write the traffic here as an htsim connection matrix", traffic);
     cmd.AddValue("seed", "stress, random: which random traffic", seed);
     cmd.AddValue("credits", "stress: receiver credits per connection (0 = off)", credits);
     cmd.AddValue("maxInFlight", "stress: messages in flight per connection (0 = no limit)", maxInFlight);
-    cmd.AddValue("fabric", "mini | bundled | threetier | pod | uneven (incast, ring and control want mini, nextpod pod)", fabric);
+    cmd.AddValue("fabric", "mini | bundled | threetier | dualmini | dual | pod | uneven (incast, ring and control want mini, nextpod pod)", fabric);
     cmd.AddValue("prioritised", "control: switches forward the messages ahead of data", prioritised);
     cmd.AddValue("ps", "Run ns-3 at 1 ps resolution instead of 1 ns", ps);
     cmd.Parse(argc, argv);
@@ -59,6 +60,10 @@ main(int argc, char* argv[])
     if (which == "incast")
     {
         work = uetcheck::Flows::Incast();
+    }
+    else if (which == "single")
+    {
+        work = uetcheck::Flows::Single();
     }
     else if (which == "nextpod")
     {
