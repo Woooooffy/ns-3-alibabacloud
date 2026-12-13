@@ -518,29 +518,31 @@ namespace ns3 {
 		m_app->QueueFragmentsForDevice(dev, std::move(frags));
 	}
 
-	// Whether `qp`, from `sender` to GPU `peer`, carries a MscclFlowIdHeader even with no flow id to
-	// put in it: with flow ids on, every connection does that leaves its host. A switch that forwards
-	// by flow id reads one from every data packet, as nothing on the wire says whether the header is
-	// there. Without it, payload bytes are taken for a flow id, and the packet follows that flow's
-	// rule: zeros, as in a credit, name flow 0. With it, MSCCL_FLOW_ID_NONE sends the packet by ECMP.
-	//
-	// A connection stays in its host if the NIC leads to an NVSwitch that the peer is on too. An
-	// NVSwitchNode alone does not settle it: it can also be the root complex a GPU reaches its
-	// network NIC through (mini_2gpu_1nic).
-	static bool NeedsFlowIdHeader(Ptr<CollectivesApplication> sender, int16_t peer, Ptr<RdmaQueuePair> qp){
-		if (!sender->GetNetworkFlowIds()) return false;
+	// Whether what `sender` sends to GPU `peer` on NIC `nic` leaves its host. It stays if the NIC leads
+	// to an NVSwitch that the peer is on too. An NVSwitchNode alone does not settle it: it can also be
+	// the root complex a GPU reaches its network NIC through (mini_2gpu_1nic).
+	static bool LeavesHost(Ptr<CollectivesApplication> sender, int16_t peer, uint32_t nic){
 		auto farEnd = [](Ptr<NetDevice> dev) -> Ptr<Node> {
 			Ptr<Channel> link = dev->GetChannel();
 			if (!link || link->GetNDevices() != 2) return nullptr;
 			return link->GetDevice(link->GetDevice(0) == dev ? 1 : 0)->GetNode();
 		};
-		Ptr<RdmaHw> rdma = sender->GetRdmaDriver()->m_rdma;
 		Ptr<Node> peerNode = NodeList::GetNode(static_cast<uint32_t>(peer));
-		Ptr<Node> hop = farEnd(rdma->m_nic[rdma->GetNicIdxOfQp(qp)].dev);
+		Ptr<Node> hop = farEnd(sender->GetRdmaDriver()->m_rdma->m_nic[nic].dev);
 		if (DynamicCast<SwitchNode>(hop)) return true;
 		for (uint32_t i = 0; i < hop->GetNDevices(); ++i)
 			if (farEnd(hop->GetDevice(i)) == peerNode) return false;
 		return true;
+	}
+
+	// Whether `qp`, from `sender` to GPU `peer`, carries a MscclFlowIdHeader even with no flow id to
+	// put in it: with flow ids on, every connection does that leaves its host. A switch that forwards
+	// by flow id reads one from every data packet, as nothing on the wire says whether the header is
+	// there. Without it, payload bytes are taken for a flow id, and the packet follows that flow's
+	// rule: zeros, as in a credit, name flow 0. With it, MSCCL_FLOW_ID_NONE sends the packet by ECMP.
+	static bool NeedsFlowIdHeader(Ptr<CollectivesApplication> sender, int16_t peer, Ptr<RdmaQueuePair> qp){
+		return sender->GetNetworkFlowIds()
+			&& LeavesHost(sender, peer, sender->GetRdmaDriver()->m_rdma->GetNicIdxOfQp(qp));
 	}
 
 	// eagerly establishes this channel's persistent RDMA connection to `peer`: allocates
@@ -641,6 +643,32 @@ namespace ns3 {
 			}
 			lanes.push_back(conn);
 		}
+	}
+
+	void MscclChannel::SetupUetSendPeer(int16_t peer){
+		Ptr<UetTransport> uet = m_app->GetUetTransport();
+		Ptr<Node> peerNode = NodeList::GetNode(static_cast<uint32_t>(peer));
+		Ptr<CollectivesApplication> peerApp =
+			DynamicCast<CollectivesApplication>(peerNode->GetApplication(0));
+		MscclChannel* peerChan = peerApp->GetChannel(m_id);
+		const int16_t myId = static_cast<int16_t>(m_app->GetNode()->GetId());
+		const uint8_t lane = 0; // UetTransport gives every GPU one port
+
+		Ptr<FabricConnection> conn = uet->Connect(m_app->GetNode(), peerNode,
+			m_app->GetRdmaDriver()->m_rdma->m_maxMsgsInFlight,
+			[peerChan, myId, lane](const uint8_t* payload, uint32_t sz){
+				peerChan->OnBytesArrivedFromPeer(myId, lane, payload, sz);
+			});
+		m_connByPeer[peer] = std::vector<Ptr<FabricConnection>>{conn};
+		if (m_app->GetSendCredits() == 0) return;
+		conn->EnableCredits(m_app->GetSendCredits());
+		// The credits' way back, as in SetupCreditReturn: a connection of the receiver's own.
+		m_creditSinks[std::make_pair(peer, lane)].conn = conn;
+		peerChan->m_creditConnToSender[std::make_pair(myId, lane)] = uet->Connect(peerNode, m_app->GetNode(),
+			peerApp->GetRdmaDriver()->m_rdma->m_maxMsgsInFlight,
+			[this, peer, lane](const uint8_t* /*payload*/, uint32_t sz){
+				OnCreditBytes(peer, lane, sz);
+			});
 	}
 
 	// One persistent qp for a whole multicast tree. What differs from SetupRdmaSendPeer:
@@ -1611,6 +1639,13 @@ namespace ns3 {
 		return DynamicCast<GPU>(GetNode())->HasPeerIpAddr(peer);
 	}
 
+	bool CollectivesApplication::UsesUet(int16_t peer){
+		if (!m_uet || !IsRdmaPeer(peer)) return false;
+		std::vector<int> nics;
+		GetRdmaDriver()->m_rdma->GetNicsToward(GetPeerIp(peer), nics);
+		return LeavesHost(this, peer, static_cast<uint32_t>(nics.at(0)));
+	}
+
 	Ptr<RdmaDriver> CollectivesApplication::GetRdmaDriver(){
 		return GetNode()->GetObject<RdmaDriver>();
 	}
@@ -2189,6 +2224,14 @@ namespace ns3 {
 		if (!m_algo->isValid){
 			NS_FATAL_ERROR("No valid algorithm found.");
 		}
+		if (m_uet){
+			for (int16_t bid = 0; bid < m_algo->nBlocks; ++bid){
+				const mscclThreadBlock* tb = &m_algo->mscclTBs[bid];
+				if (tb->nSendPeers < 2 && tb->nRecvPeers < 2) continue;
+				NS_FATAL_ERROR("Node " << GetNode()->GetId() << " TB " << bid << " is a switch multicast or receives an"
+					" in-switch reduction. UET has neither: its switches only forward. Use a unicast schedule, or RDMA.");
+			}
+		}
 		// Switch-multicast threadblocks (send="a,b,...") run only where the pieces they rely on are
 		// in force. Each check names the knob, since every failure here would otherwise surface as
 		// a hang or a run that silently delivered to one receiver.
@@ -2398,7 +2441,8 @@ namespace ns3 {
 			MscclChannel* chan = &m_channels[i];
 			for (int s = 0; s < chanInfo->nSendPeers; ++s){
 				int16_t peer = chanInfo->sendPeerInfo[s].peer;
-				if (IsRdmaPeer(peer)) chan->SetupRdmaSendPeer(peer);
+				if (UsesUet(peer)) chan->SetupUetSendPeer(peer);
+				else if (IsRdmaPeer(peer)) chan->SetupRdmaSendPeer(peer);
 			}
 		}
 		// Multicast threadblocks are not in the channels' send-peer summaries (there is no one

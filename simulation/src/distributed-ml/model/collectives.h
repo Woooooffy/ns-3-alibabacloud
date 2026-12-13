@@ -12,6 +12,7 @@
 #include "utils.h"
 #include "msccl-header.h"
 #include "fabric-connection.h"
+#include "uet-transport.h"
 
 #include <map>
 #include <vector>
@@ -288,6 +289,9 @@ namespace ns3 {
 			// into OnBytesArrivedFromPeer, ignoring RdmaHw's wire-level sequence number entirely
 			// (see OnBytesArrivedFromPeer's comment).
 			void SetupRdmaSendPeer(int16_t peer);
+			// The same over UET, for a peer CollectivesApplication::UsesUet names: one UET connection
+			// for the data, and with SendCredits one back for the credits.
+			void SetupUetSendPeer(int16_t peer);
 			// The switch-multicast counterpart, for the multicast threadblock `bid`: ONE qp for the
 			// whole tree (its packets carry the tree's flow id and the switches copy them), and an
 			// rx qp on every receiver hanging this sender's bytes on that receiver's FIFO for us.
@@ -533,6 +537,13 @@ namespace ns3 {
 			// RDMA-fabric helpers
 			bool IsRdmaPeer(int16_t peer);
 			Ptr<RdmaDriver> GetRdmaDriver();
+			// Run this GPU's connections to other servers over `uet`. Every GPU of a run must be given
+			// the same one, before the application starts; without it everything runs over RDMA.
+			void SetUetTransport(Ptr<UetTransport> uet) { m_uet = uet; }
+			Ptr<UetTransport> GetUetTransport() const { return m_uet; }
+			// Whether the connection to `peer` runs over UET: peers reached through an NVSwitch stay
+			// on the ns-3 RDMA path, which is what models NVLink here.
+			bool UsesUet(int16_t peer);
 			Ipv4Address GetMyIp();
 			Ipv4Address GetPeerIp(int16_t peer);
 			uint32_t GetPeerWin(int16_t peer);
@@ -748,6 +759,7 @@ namespace ns3 {
 			// they share one qp (or, with NIC merging, a fixed set of qps that each drain their
 			// slice of every message in order).
 			std::map<int16_t, std::queue<int64_t>> m_pendingNetFlag;
+			Ptr<UetTransport> m_uet; // null: everything over RDMA
 			uint16_t m_rdmaSportCounter = 0; // node-global; see AllocateRdmaSport
 			// NicSelection attribute; see GetRdmaLaneCount and MscclChannel::SetupRdmaSendPeer
 			NicSelection m_nicSelection = NIC_SCHEDULED;
