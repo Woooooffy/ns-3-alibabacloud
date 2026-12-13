@@ -1,3 +1,6 @@
 [submodule "topology/dsl-frontend"]
 	path = topology/dsl-frontend
 	url = git@github.com:Woooooffy/topology-dsl-frontend
+[submodule "simulation/third_party/uet-htsim"]
+	path = simulation/third_party/uet-htsim
+	url = https://github.com/ultraethernet/uet-htsim
