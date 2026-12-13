@@ -152,6 +152,20 @@ CONFIGS = collections.OrderedDict([
     # schedule that is not ours too.
     ("optccl",     dict(rate=0, netDeps=0, flowId=0, nicSel="merged", remoteDeps=0, sched="optccl")),
     ("optccl-all", dict(rate=1, netDeps=1, flowId=1, nicSel="schedule", remoteDeps=1, sched="optccl")),
+    # Which of those features earns its place, on one and the same schedule. `optccl` cannot be the
+    # zero for that: its XML is a separate lowering with no net gates, flow ids
+    # or remote gates in it, so turning a feature on there with --rate=0 would do nothing,
+    # silently. `optccl-feat` is optccl-all's XML and JSON under a second name, plus a _no_rate
+    # twin that drops the rate attribute and nothing else; optccl-none is the zero, and
+    # optccl-all (the same file again) is everything on.
+    ("optccl-none",      dict(rate=0, netDeps=0, flowId=0, nicSel="merged", remoteDeps=0, sched="optccl-feat")),
+    ("optccl-rate",      dict(rate=1, netDeps=0, flowId=0, nicSel="merged", remoteDeps=0, sched="optccl-feat")),
+    ("optccl-deps",      dict(rate=0, netDeps=1, flowId=0, nicSel="merged", remoteDeps=1, sched="optccl-feat")),
+    ("optccl-nic",       dict(rate=0, netDeps=0, flowId=0, nicSel="schedule", remoteDeps=0, sched="optccl-feat")),
+    ("optccl-route",     dict(rate=0, netDeps=0, flowId=1, nicSel="schedule", remoteDeps=0, sched="optccl-feat")),
+    ("optccl-noRate",    dict(rate=0, netDeps=1, flowId=1, nicSel="schedule", remoteDeps=1, sched="optccl-feat")),
+    ("optccl-noDeps",    dict(rate=1, netDeps=0, flowId=1, nicSel="schedule", remoteDeps=0, sched="optccl-feat")),
+    ("optccl-noRoute",   dict(rate=1, netDeps=1, flowId=0, nicSel="merged", remoteDeps=1, sched="optccl-feat")),
     # The remote pacing gates (remotedep/remotenotify) as their own knob, alone and subtracted
     # from the full set. Opt-in: only schedules that carry remote gates (2B and 2C today) can tell these
     # apart from baseline and all, so on everything else they would be duplicate runs. The
