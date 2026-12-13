@@ -333,11 +333,23 @@ struct Options {
     uint32_t sendCredits = 2;
     int64_t creditPostNs = 0;
     int64_t p2pCreditNs = 0;
+    // Switches forward credits ahead of data, over RDMA and UET alike (CollectivesApplication's
+    // CreditHighPrio). 0 is the model before 2026-12-14: credits in the data's class.
+    bool creditHighPrio = true;
     // Reliability of switch-multicast connections (schedules with <tb send="a,b,...">); inert
     // otherwise. agg: every receiver acks, the sender advances on the slowest one. ud: no acks
     // on the multicast connection (unicast keeps them), loss unrecoverable. --l2Ack=0 removes
     // acks everywhere, which makes the two identical -- that is the third, all-lossless point.
     std::string mcast = "agg";
+    // What carries traffic between servers. rdma: the ns-3 RoCE model. uet: Ultra Ethernet, simulated
+    // by uet-htsim on the same topology (src/uet/README.md); NVLink stays in ns-3. UET sprays packets
+    // over every path and paces them itself, so the schedule's flow ids, NIC choices and rates do not
+    // apply, and --l2Ack, --ackEveryNPkts and --rateTargeting act on NVLink traffic only. What still
+    // applies: the schedule's order and dependences (--netDeps, --remoteDeps), --sendCredits,
+    // --maxMsgsInFlight and the pipelining options.
+    std::string transport = "rdma";
+    uint32_t uetSeed = 13;  // of UET's packet spraying
+    bool uetLog = false;    // keep htsim's own log in logs/uet_htsim_<label>.log
     // Debug: drop one copy of the multicast packet with this flow id and sequence number (byte
     // offset on its qp), once, on the last branch of the first switch that copies it. Exercises
     // NAK gating under agg and the loss report under ud. 4294967295 = off.
@@ -375,12 +387,16 @@ struct Options {
         cmd.AddValue("sendOverheadNs", "Per-message send overhead in ns: each message reaches the NIC this long after its send is posted (concurrently for messages posted together; ACKs never pay it). Negative = the scratch's derived value, where it has one", sendOverheadNs);
         cmd.AddValue("sendCredits", "Ops a connection lane may have outstanding until its receiver consumes them (MSCCL's FIFO: 2); 0 = no such limit", sendCredits);
         cmd.AddValue("creditPostNs", "With --sendCredits, RDMA: ns from the receiver consuming an op to its posting the 64-byte credit message (whose network trip is simulated)", creditPostNs);
+        cmd.AddValue("creditHighPrio", "With --sendCredits: switches forward credits ahead of data (0 = in the data's class)", creditHighPrio);
         cmd.AddValue("p2pCreditNs", "With --sendCredits, direct links: ns from the receiver consuming an op to the sender seeing the credit", p2pCreditNs);
         cmd.AddValue("fusedSlices", "Slices an rcs step forwards each sub-transfer in, each once fully landed (2 = MSCCL kernel, 1 = store-and-forward)", fusedSlices);
         cmd.AddValue("syncBlocks", "Barrier all threadblocks at each gridOffset iteration boundary (inert unless --protoChunkBytes makes nLoops > 1)", syncBlocks);
         cmd.AddValue("maxMsgsInFlight", "Messages a qp may have in flight at once", maxMsgsInFlight);
         cmd.AddValue("l2Ack", "Ack mode: 0 = no-ack (sender self-acknowledges at send completion), nonzero = acks on", l2AckInterval);
         cmd.AddValue("ackEveryNPkts", "Mid-message ack coalescing in packets; message-closing packets are acked regardless (0 = only those)", ackEveryNPkts);
+        cmd.AddValue("transport", "Between servers: rdma (the ns-3 RoCE model) | uet (Ultra Ethernet, simulated by uet-htsim; flow ids, NIC choices and rates do not apply)", transport);
+        cmd.AddValue("uetSeed", "With --transport=uet: seed of the packet spraying", uetSeed);
+        cmd.AddValue("uetLog", "With --transport=uet: keep htsim's own log in logs/uet_htsim_<label>.log", uetLog);
         cmd.AddValue("mcast", "Switch-multicast reliability: agg (receivers ack, sender takes the minimum) | ud (no acks on multicast connections)", mcast);
         cmd.AddValue("dbgDropMcastFlow", "Debug: flow id of a multicast packet to drop once on one branch (4294967295 = off)", dbgDropMcastFlow);
         cmd.AddValue("dbgDropMcastSeq", "Debug: sequence number (byte offset on its qp) of that packet; not its qp's last packet", dbgDropMcastSeq);
@@ -411,6 +427,12 @@ struct Options {
             NS_FATAL_ERROR("Unknown --mcast value '" << mcast << "' (expected agg|ud).");
         if (checkLog != "silent" && checkLog != "minimal" && checkLog != "verbose")
             NS_FATAL_ERROR("Unknown --checkLog value '" << checkLog << "' (expected silent|minimal|verbose).");
+        if (transport != "rdma" && transport != "uet")
+            NS_FATAL_ERROR("Unknown --transport value '" << transport << "' (expected rdma|uet).");
+        if (transport == "uet") {
+            flowId = false;  // nothing would read them, and no switch JSON is needed
+            nicSel = "rr";   // one lane per connection; UetTransport gives each GPU one port
+        }
         g_qlenRows = qlenRows;
     }
 
@@ -554,6 +576,8 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
             << " must be >= 0.");
     app_helper.SetAttribute("SendCredits", UintegerValue(opt.sendCredits));
     app_helper.SetAttribute("CreditPostDelay", TimeValue(NanoSeconds(opt.creditPostNs)));
+    // Set only to turn it off, so that an NS_ATTRIBUTE_DEFAULT still reaches a run without the flag.
+    if (!opt.creditHighPrio) app_helper.SetAttribute("CreditHighPrio", BooleanValue(false));
     app_helper.SetAttribute("P2pCreditDelay", TimeValue(NanoSeconds(opt.p2pCreditNs)));
     app_helper.SetAttribute("NicSelection", StringValue(
         opt.nicSel == "schedule" ? "SCHEDULED" : (opt.nicSel == "merged" ? "MERGED" : "ROUND_ROBIN")));
@@ -587,6 +611,17 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
             }
             app->SetSendOverheadByPeer(row);
         }
+    }
+
+    Ptr<UetTransport> uetTransport;
+    if (opt.transport == "uet") {
+        UetTransport::Config uetConfig;
+        uetConfig.seed = opt.uetSeed;
+        if (opt.uetLog)
+            uetConfig.logPath = ns3::SystemPath::Append(LOG_DIR, "uet_htsim_" + opt.label + ".log");
+        uetTransport = Create<UetTransport>(gpunodes, uetConfig);
+        for (uint32_t i = 0; i < apps.GetN(); ++i)
+            DynamicCast<CollectivesApplication>(apps.Get(i))->SetUetTransport(uetTransport);
     }
 
     // The ctor's `verbose` flag only seeds the log mode; SetLogMode below is what governs.
@@ -747,11 +782,16 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
 
     std::cout << "Topology: " << opt.stem << " (" << opt.ranks << " GPUs, "
               << regswtches.GetN() << " switches, " << nvswtches.GetN() << " host switches)" << std::endl;
-    std::cout << "NIC selection: " << (opt.nicSel == "schedule" ? "schedule-pinned (one qp per connection)"
-        : (opt.nicSel == "merged" ? "merged NIC (one qp per NIC, message split across them)"
-                                  : "round-robin (one qp per connection)")) << std::endl;
-    std::cout << "Network flow ids: " << (opt.flowId ? "on (custom headers + per-flow switch forwarding)"
-                                                     : "off (no header on the wire, plain ECMP)") << std::endl;
+    if (uetTransport) {
+        std::cout << "Transport between servers: UET, simulated by uet-htsim (the schedule's flow ids, "
+                     "NIC choices and rates do not apply)" << std::endl;
+    } else {
+        std::cout << "NIC selection: " << (opt.nicSel == "schedule" ? "schedule-pinned (one qp per connection)"
+            : (opt.nicSel == "merged" ? "merged NIC (one qp per NIC, message split across them)"
+                                      : "round-robin (one qp per connection)")) << std::endl;
+        std::cout << "Network flow ids: " << (opt.flowId ? "on (custom headers + per-flow switch forwarding)"
+                                                         : "off (no header on the wire, plain ECMP)") << std::endl;
+    }
     std::cout << "Network deps (netdepid/netdeps): " << (opt.netDeps ? "honored" : "skipped") << std::endl;
     std::cout << "Remote deps (remotedep/remotenotify): " << (opt.remoteDeps ? "honored" : "skipped") << std::endl;
     if (!opt.sendOverheadByPeerNs.empty())
@@ -759,16 +799,21 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
     else
         std::cout << "Send overhead: " << opt.sendOverheadNs << " ns per message"
                   << (opt.sendOverheadNs ? " (on posting, before the NIC; ACKs exempt)" : " (none)") << std::endl;
+    BooleanValue creditHighPrio;
+    apps.Get(0)->GetAttribute("CreditHighPrio", creditHighPrio);
     if (opt.sendCredits)
         std::cout << "Send credits: " << opt.sendCredits << " ops per connection lane; RDMA credit posted "
-                  << opt.creditPostNs << " ns after the receiver consumes an op (64 B, data class), direct-link "
+                  << opt.creditPostNs << " ns after the receiver consumes an op (64 B, "
+                  << (creditHighPrio.Get() ? "ahead of data at switches" : "data class") << "), direct-link "
                   << "credit back after " << opt.p2pCreditNs << " ns" << std::endl;
     else
         std::cout << "Send credits: none (only the ack-freed in-flight window)" << std::endl;
     std::cout << "Algorithm XML: " << XML_ALGO << std::endl;
-    std::cout << "Switch queue trace: " << (opt.qlenRows ? qlenPath : std::string("(rows off)")) << std::endl;
-    std::cout << "Switch peak-queue summary: " << qmaxPath << std::endl;
-    std::cout << "Switch drop/PFC trace: " << eventPath << std::endl;
+    if (!uetTransport) {
+        std::cout << "Switch queue trace: " << (opt.qlenRows ? qlenPath : std::string("(rows off)")) << std::endl;
+        std::cout << "Switch peak-queue summary: " << qmaxPath << std::endl;
+        std::cout << "Switch drop/PFC trace: " << eventPath << std::endl;
+    }
     // The collective's runtime is when its last step completed on any rank. Simulator::Now() is
     // the last event of any kind, which with --nicBwInterval is the sampler tick after the run
     // ended, so it overstates the runtime by up to one interval. Both are printed; the sweep
@@ -789,21 +834,31 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
     std::cout << "Simulator end (last event of any kind): " << Simulator::Now().GetNanoSeconds()
               << " nanoseconds" << std::endl;
 
-    std::cout << "Switch port utilization: " << portPath << std::endl;
-    std::cout << "Fabric end (last switch data dequeue): " << fabricEnd << " ns" << std::endl;
-    if (!s2sBytes.empty()) {
-        uint64_t sum = 0, mx = 0, mn = UINT64_MAX;
-        for (uint64_t b : s2sBytes) { sum += b; mx = std::max(mx, b); mn = std::min(mn, b); }
-        const double mean = (double) sum / s2sBytes.size();
-        std::cout << "Switch-to-switch data bytes over " << s2sBytes.size() << " ports: min "
-                  << mn << " / mean " << (uint64_t) mean << " / max " << mx
-                  << " (max/mean " << (mean > 0 ? mx / mean : 0.0) << ")" << std::endl;
-    }
-    if (busiest.busyNs > 0) {
-        std::cout << "Busiest switch port: sw " << busiest.sw << " port " << busiest.port
-                  << " -> node " << busiest.peer << ", " << (uint64_t) busiest.busyNs
-                  << " ns of data at line rate (" << 100.0 * busiest.busyNs / fabricEnd
-                  << "% of fabric end)" << std::endl;
+    if (uetTransport) {
+        // The ns-3 switches are idle: the traces above hold nothing, and a packet in them would mean
+        // a connection that should run over UET does not.
+        uint64_t strays = 0;
+        for (const auto& kv : g_portStats) strays += kv.second.dataBytes + kv.second.ctrlBytes;
+        if (strays > 0)
+            NS_FATAL_ERROR("BUG: " << strays << " bytes crossed ns-3's switches in a UET run.");
+        uetTransport->PrintReport(std::cout);
+    } else {
+        std::cout << "Switch port utilization: " << portPath << std::endl;
+        std::cout << "Fabric end (last switch data dequeue): " << fabricEnd << " ns" << std::endl;
+        if (!s2sBytes.empty()) {
+            uint64_t sum = 0, mx = 0, mn = UINT64_MAX;
+            for (uint64_t b : s2sBytes) { sum += b; mx = std::max(mx, b); mn = std::min(mn, b); }
+            const double mean = (double) sum / s2sBytes.size();
+            std::cout << "Switch-to-switch data bytes over " << s2sBytes.size() << " ports: min "
+                      << mn << " / mean " << (uint64_t) mean << " / max " << mx
+                      << " (max/mean " << (mean > 0 ? mx / mean : 0.0) << ")" << std::endl;
+        }
+        if (busiest.busyNs > 0) {
+            std::cout << "Busiest switch port: sw " << busiest.sw << " port " << busiest.port
+                      << " -> node " << busiest.peer << ", " << (uint64_t) busiest.busyNs
+                      << " ns of data at line rate (" << 100.0 * busiest.busyNs / fabricEnd
+                      << "% of fabric end)" << std::endl;
+        }
     }
 
     // How much of the traffic the switch JSON actually steered. A miss means a flow-id-carrying
@@ -827,8 +882,10 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
     // XML, but a cap that never reaches the shaper, one that never binds, and one the shaper
     // cannot express (a message of a single MTU has no inter-packet gap to stretch) all
     // produce runs indistinguishable from --rate=0. This says which of those happened.
-    RdmaHw::PrintPaceStats(std::cout);
-    RdmaHw::PrintAckReqStats(std::cout);
+    if (!uetTransport) {
+        RdmaHw::PrintPaceStats(std::cout);
+        RdmaHw::PrintAckReqStats(std::cout);
+    }
     RdmaHw::PrintMcastStats(std::cout); // prints nothing unless the schedule multicasts
     SwitchNode::PrintReduceStats(std::cout); // prints nothing unless a switch reduces
 

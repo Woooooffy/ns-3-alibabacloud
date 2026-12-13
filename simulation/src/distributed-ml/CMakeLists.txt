@@ -27,6 +27,8 @@ build_lib(
 								 model/gpu.cc
                  model/algo_topology.cc
 								 model/collectives.cc
+								 model/fabric-connection.cc
+								 model/uet-transport.cc
 								 model/msccl-header.cc
 #								 model/msccl-channel.cc
 								 helper/collectives-helper.cc
@@ -38,6 +40,8 @@ build_lib(
 								 model/gpu.h
                  model/algo_topology.h
 								 model/collectives.h
+								 model/fabric-connection.h
+								 model/uet-transport.h
 								 model/utils.h
 								 model/msccl-header.h
 #								 model/msccl-channel.h
@@ -46,7 +50,7 @@ build_lib(
 								 helper/rdma-fabric-helper.h
 								 model/topo_examples.h
 								 model/collective-tests.h
-    LIBRARIES_TO_LINK ${libcore} ${libnetwork} ${libinternet} ${libpoint-to-point} ${libbridge} ${EXTRA_LIBS}
+    LIBRARIES_TO_LINK ${libcore} ${libnetwork} ${libinternet} ${libpoint-to-point} ${libbridge} ${libuet} ${EXTRA_LIBS}
     TEST_SOURCES test/distributed-training-test-suite.cc
                  test/rdma-fabric-helper-test-suite.cc
                  ${examples_as_tests_sources}

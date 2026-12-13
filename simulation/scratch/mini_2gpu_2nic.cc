@@ -52,7 +52,7 @@ int main(int argc, char *argv[]) {
     QbbHelper link_helper0;
     link_helper0.SetDeviceAttribute("Mtu", UintegerValue(4096));
     link_helper0.SetChannelAttribute("Delay", StringValue("700ns"));
-    link_helper0.SetDeviceAttribute("DataRate", StringValue("200Gbps"));
+    link_helper0.SetDeviceAttribute("DataRate", StringValue("900GBps"));
     
     QbbHelper link_helper1;
     link_helper1.SetDeviceAttribute("Mtu", UintegerValue(4096));
