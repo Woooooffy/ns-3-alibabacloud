@@ -155,10 +155,12 @@ public:
   // there is no spare in-band bit to mark it with (ToS bits 0-1 are ECN, which switches
   // rewrite in flight, and bit 2 is NVLS, tested by exact equality). So it always reads the
   // field -- on a headerless packet that just pulls 4 payload bytes into udp.mscclFlowId,
-  // which is harmless: nothing after that read touches the iterator, and the only consumer
-  // (SwitchNode::SendToDev) is unreachable for such packets, which are intra-NVSwitch by
-  // construction. Only the *size* has to be corrected, and only by the receiver, which does
-  // know: RdmaHw::ReceiveUdp calls this after its rx-qp lookup, before sizing the payload.
+  // which is harmless only where nothing routes by it. Nothing after that read touches the
+  // iterator, and the only consumer, SwitchNode::SendToDev, never sees such a packet while it
+  // forwards by flow id: there every connection carries the header, with NO_FLOW_ID in it if the
+  // schedule gives it none (NeedsFlowIdHeader in collectives.cc). Only the *size* has to be
+  // corrected, and only by the receiver, which does know: RdmaHw::ReceiveUdp calls this after its
+  // rx-qp lookup, before sizing the payload.
   void SetMscclFlowIdPresent (bool present) { m_hasMscclFlowId = present; }
   bool GetMscclFlowIdPresent (void) const { return m_hasMscclFlowId; }
 

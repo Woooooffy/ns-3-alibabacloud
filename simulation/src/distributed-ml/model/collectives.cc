@@ -518,6 +518,31 @@ namespace ns3 {
 		m_app->QueueFragmentsForDevice(dev, std::move(frags));
 	}
 
+	// Whether `qp`, from `sender` to GPU `peer`, carries a MscclFlowIdHeader even with no flow id to
+	// put in it: with flow ids on, every connection does that leaves its host. A switch that forwards
+	// by flow id reads one from every data packet, as nothing on the wire says whether the header is
+	// there. Without it, payload bytes are taken for a flow id, and the packet follows that flow's
+	// rule: zeros, as in a credit, name flow 0. With it, MSCCL_FLOW_ID_NONE sends the packet by ECMP.
+	//
+	// A connection stays in its host if the NIC leads to an NVSwitch that the peer is on too. An
+	// NVSwitchNode alone does not settle it: it can also be the root complex a GPU reaches its
+	// network NIC through (mini_2gpu_1nic).
+	static bool NeedsFlowIdHeader(Ptr<CollectivesApplication> sender, int16_t peer, Ptr<RdmaQueuePair> qp){
+		if (!sender->GetNetworkFlowIds()) return false;
+		auto farEnd = [](Ptr<NetDevice> dev) -> Ptr<Node> {
+			Ptr<Channel> link = dev->GetChannel();
+			if (!link || link->GetNDevices() != 2) return nullptr;
+			return link->GetDevice(link->GetDevice(0) == dev ? 1 : 0)->GetNode();
+		};
+		Ptr<RdmaHw> rdma = sender->GetRdmaDriver()->m_rdma;
+		Ptr<Node> peerNode = NodeList::GetNode(static_cast<uint32_t>(peer));
+		Ptr<Node> hop = farEnd(rdma->m_nic[rdma->GetNicIdxOfQp(qp)].dev);
+		if (DynamicCast<SwitchNode>(hop)) return true;
+		for (uint32_t i = 0; i < hop->GetNDevices(); ++i)
+			if (farEnd(hop->GetDevice(i)) == peerNode) return false;
+		return true;
+	}
+
 	// eagerly establishes this channel's persistent RDMA connection to `peer`: allocates
 	// this connection's sport once (for its whole lifetime, not per Send() call -- the
 	// receiver's ReceiverCheckSeq relies on all of this connection's bytes sharing one
@@ -549,7 +574,7 @@ namespace ns3 {
 			DynamicCast<GPU>(m_app->GetNode())->GetPeerNic(peer, m_id, scheduledNic);
 		}
 
-		// Whether this connection puts a flow id on the wire at all. One decision for the whole
+		// Whether this connection has flow ids to put on the wire. One decision for the whole
 		// connection, taken here so the sender can stamp the receiver's matching bit below rather
 		// than have both ends derive it and risk disagreeing.
 		const bool emitFlowIdHdr = m_app->ConnectionCarriesFlowIds(peer, m_id);
@@ -588,11 +613,6 @@ namespace ns3 {
 			// A contributor to an in-switch reduction the peer receives on this channel: its rx qp
 			// joins the tree's other contributors' (the peer checks a merge has one lane).
 			if (peerChan->IsMergedContributor(myId)) peerChan->RegisterMergedRxQp(myId, rxQp);
-			// Set from the sending side, alongside m_perPktFn and for the same reason: the
-			// receiver cannot tell from the wire whether these packets carry a MscclFlowIdHeader
-			// (there is no in-band marker), and it needs to know to size the payload correctly.
-			// Stamping it here rather than recomputing it there makes disagreement impossible.
-			rxQp->m_expectFlowIdHdr = emitFlowIdHdr;
 
 			uint32_t pinnedNic = (nLanes > 1)
 				? (lane < nics.size() ? (uint32_t) nics[lane] : RdmaQueuePair::NIC_UNPINNED)
@@ -608,7 +628,12 @@ namespace ns3 {
 				m_app->GetMyIp(), m_app->GetPeerIp(peer), sport, MSCCL_RDMA_DPORT,
 				m_app->GetPeerWin(peer), m_app->GetPeerBaseRtt(peer), MSCCL_FLOW_ID_NONE, Callback<void>(), Callback<void>(),
 				nullptr, /* autoClose */ false, pinnedNic);
-			qp->m_emitFlowIdHdr = emitFlowIdHdr;
+			qp->m_emitFlowIdHdr = emitFlowIdHdr || NeedsFlowIdHeader(m_app, peer, qp);
+			// Set from the sending side, alongside m_perPktFn and for the same reason: the
+			// receiver cannot tell from the wire whether these packets carry a MscclFlowIdHeader
+			// (there is no in-band marker), and it needs to know to size the payload correctly.
+			// Stamping it here rather than recomputing it there makes disagreement impossible.
+			rxQp->m_expectFlowIdHdr = qp->m_emitFlowIdHdr;
 			if (m_app->GetSendCredits() > 0){
 				qp->m_creditGated = true;
 				qp->GrantCredits(m_app->GetSendCredits());
@@ -802,7 +827,8 @@ namespace ns3 {
 	// one-way, so the receiver gets a qp of its own back to this sender, one per connection lane:
 	// same priority group as the data, a sport of the receiver's own (its node-global counter,
 	// so the (sender ip, sport, pg) rx-qp key stays unique), on the receiver's NIC for the lane
-	// as the data qp picks it, and no flow id (nothing routes credits by one). Acked like data.
+	// as the data qp picks it. Acked like data. No flow id routes credits: they go by ECMP, which
+	// with flow ids on takes a header saying so (NeedsFlowIdHeader).
 	//
 	// A receiver keeps one FIFO per sender lane, whichever connection fills it: a tree's bytes
 	// land on the same lane-0 FIFO as a unicast connection's from the same sender (see
@@ -835,7 +861,6 @@ namespace ns3 {
 		rxQp->m_perPktFn = [this, peer, lane](const uint8_t* /*payload*/, uint32_t sz, uint64_t /*seqOffset*/){
 			OnCreditBytes(peer, lane, sz);
 		};
-		rxQp->m_expectFlowIdHdr = false;
 
 		// The receiver's NIC for this lane, by the data qp's rule from the receiver's side.
 		uint32_t nic = RdmaQueuePair::NIC_UNPINNED;
@@ -853,7 +878,8 @@ namespace ns3 {
 			peerIp, myIpAtPeer, sport, MSCCL_RDMA_DPORT,
 			peerApp->GetPeerWin(myId), peerApp->GetPeerBaseRtt(myId), MSCCL_FLOW_ID_NONE, Callback<void>(), Callback<void>(),
 			nullptr, /* autoClose */ false, nic);
-		creditQp->m_emitFlowIdHdr = false;
+		creditQp->m_emitFlowIdHdr = NeedsFlowIdHeader(peerApp, myId, creditQp);
+		rxQp->m_expectFlowIdHdr = creditQp->m_emitFlowIdHdr;
 		peerChan->m_creditQpToSender[std::make_pair(myId, lane)] = creditQp;
 
 		NS_LOG_INFO("Node " << peer << " chan " << (int)m_id << ": established credit qp (sport=" << sport

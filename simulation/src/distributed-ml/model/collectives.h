@@ -562,13 +562,16 @@ namespace ns3 {
 			// wire: true only when network flow ids are enabled AND this connection's schedule
 			// steps actually name any. Cached per (peer, chan).
 			//
-			// In every schedule written so far this is exactly "this connection crosses the
-			// fabric": flow-id-bearing and intra-NVSwitch connections are disjoint, and no
-			// connection mixes labelled with unlabelled steps -- so intra-node RDMA never carries
-			// the header, without needing a separate rule for the NVSwitch path. A schedule that
-			// did mix them would round up to "emit on all of this connection's steps", which stays
-			// correct: unlabelled steps send MSCCL_FLOW_ID_NONE and switches fall through to ECMP.
+			// In most schedules this is exactly "this connection crosses the fabric": flow-id-bearing
+			// and intra-NVSwitch connections are disjoint, and no connection mixes labelled with
+			// unlabelled steps -- so intra-node RDMA never carries the header. A schedule that did mix
+			// them would round up to "emit on all of this connection's steps", which stays correct:
+			// unlabelled steps send MSCCL_FLOW_ID_NONE and switches fall through to ECMP.
+			//
+			// Where it is not, a fabric connection with no flow ids gets the header all the same, with
+			// MSCCL_FLOW_ID_NONE in it: see NeedsFlowIdHeader in collectives.cc.
 			bool ConnectionCarriesFlowIds(int16_t peer, int16_t chan);
+			bool GetNetworkFlowIds() const { return m_networkFlowIds; }
 			uint32_t GetFusedSendSlices() const { return m_fusedSendSlices; }
 			Time GetSendOverhead() const { return m_sendOverhead; }
 			uint32_t GetSendCredits() const { return m_sendCredits; }
