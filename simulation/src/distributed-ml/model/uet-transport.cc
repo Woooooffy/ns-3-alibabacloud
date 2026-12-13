@@ -1,12 +1,13 @@
 #include "uet-transport.h"
 
 #include "ns3/log.h"
+#include "ns3/nvswitch-node.h"
 #include "ns3/qbb-channel.h"
 #include "ns3/qbb-net-device.h"
 #include "ns3/switch-node.h"
 
 #include <set>
-#include <sstream>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -16,116 +17,126 @@ namespace ns3 {
 
 	namespace {
 
-		// One link from a node to a switch.
-		struct SwitchLink{
-			Ptr<SwitchNode> to;
+		// One end of a link, seen from the node it belongs to.
+		struct LinkEnd{
+			Ptr<Node> to;
+			uint32_t channel; // the same from both ends
 			uint64_t bps;
-			Time delay;
+			uint64_t delayPs;
 		};
 
-		std::vector<SwitchLink> LinksToSwitches(Ptr<Node> node){
-			std::vector<SwitchLink> links;
+		std::vector<LinkEnd> LinksOf(Ptr<Node> node){
+			std::vector<LinkEnd> links;
 			for (uint32_t i = 0; i < node->GetNDevices(); ++i){
 				Ptr<QbbNetDevice> dev = DynamicCast<QbbNetDevice>(node->GetDevice(i));
 				Ptr<QbbChannel> ch = dev ? DynamicCast<QbbChannel>(dev->GetChannel()) : nullptr;
 				if (!ch) continue;
-				Ptr<SwitchNode> sw = DynamicCast<SwitchNode>(ch->GetDevice(ch->GetDevice(0) == dev ? 1 : 0)->GetNode());
-				if (sw) links.push_back({sw, dev->GetDataRate().GetBitRate(), ch->GetDelay()});
+				links.push_back({ch->GetDevice(ch->GetDevice(0) == dev ? 1 : 0)->GetNode(), ch->GetId(),
+					dev->GetDataRate().GetBitRate(), static_cast<uint64_t>(ch->GetDelay().GetPicoSeconds())});
 			}
 			return links;
 		}
 
-		// Sets `gbps` and `ns` from the first link and stops the run on any later one that differs.
-		void Take(const SwitchLink& link, const std::string& what, uint32_t& gbps, uint32_t& ns){
-			const uint32_t g = static_cast<uint32_t>(link.bps / 1000000000);
-			const uint32_t n = static_cast<uint32_t>(link.delay.GetNanoSeconds());
-			if (link.bps % 1000000000 != 0 || (gbps != 0 && (g != gbps || n != ns))){
-				NS_FATAL_ERROR("UET: " << what << " runs at " << link.bps / 1e9 << " Gbps with " << n << " ns of delay. htsim"
-					" needs whole Gbps, and all links of a tier alike" << (gbps ? " (earlier ones: " + std::to_string(gbps)
-					+ " Gbps, " + std::to_string(ns) + " ns)." : "."));
-			}
-			gbps = g;
-			ns = n;
+		std::vector<LinkEnd> LinksToSwitches(Ptr<Node> node){
+			std::vector<LinkEnd> links;
+			for (const LinkEnd& l : LinksOf(node))
+				if (DynamicCast<SwitchNode>(l.to)) links.push_back(l);
+			return links;
 		}
 
 	} // namespace
 
 	UetTransport::UetTransport(const NodeContainer& gpus, const Config& config): m_spec(ReadTopology(gpus)){
 		const std::string why = m_spec.Check();
-		if (!why.empty()) NS_FATAL_ERROR("UET: htsim cannot build this network: " << why << ".");
+		if (!why.empty()) NS_FATAL_ERROR("UET: this network cannot be simulated: " << why << ".");
 		uet::UetNetwork::Config c;
-		c.topology = m_spec;
+		c.fabric = m_spec;
 		c.seed = config.seed;
 		c.logPath = config.logPath;
 		m_net = std::make_unique<uet::UetNetwork>(c, m_clock);
+		if (const uint32_t n = m_net->CountUnequalChoices()){
+			NS_LOG_UNCOND("UET: " << n << " switch(es) spread traffic over links of different speed or delay. UET's"
+				" congestion control is designed for equal paths (UE spec 1.1, 3.6.16), so expect it to do poorly here.");
+		}
 	}
 
-	uet::LeafSpineSpec UetTransport::ReadTopology(const NodeContainer& gpus){
-		uet::LeafSpineSpec spec;
-		std::vector<Ptr<SwitchNode>> leaves; // in the order of their first GPU
-		std::map<uint32_t, std::vector<uint32_t>> gpusOf; // leaf node id -> its GPUs' node ids
+	uet::FabricSpec UetTransport::ReadTopology(const NodeContainer& gpus){
+		struct NetworkPort{
+			LinkEnd link;       // into the network
+			uint64_t legPs = 0; // from the GPU to the NIC, if that is a node of its own
+		};
+		std::vector<NetworkPort> ports;
+		std::map<uint32_t, uint32_t> portOfNic; // NIC node id -> port
 		for (uint32_t g = 0; g < gpus.GetN(); ++g){
-			const uint32_t id = gpus.Get(g)->GetId();
-			const std::vector<SwitchLink> links = LinksToSwitches(gpus.Get(g));
-			if (links.size() != 1){
-				NS_FATAL_ERROR("UET: GPU " << id << " has " << links.size() << " links to switches. Each GPU needs exactly one:"
-					" NICs shared through the host, and several network planes, are not supported yet.");
+			Ptr<Node> gpu = gpus.Get(g);
+			std::set<uint32_t> mine;
+			for (const LinkEnd& l : LinksOf(gpu)){
+				if (DynamicCast<SwitchNode>(l.to)){
+					mine.insert(static_cast<uint32_t>(ports.size()));
+					ports.push_back({l, 0});
+					continue;
+				}
+				if (!DynamicCast<NVSwitchNode>(l.to)) continue;
+				const std::vector<LinkEnd> up = LinksToSwitches(l.to);
+				if (up.empty()) continue; // an NVSwitch, not a NIC
+				if (up.size() > 1){
+					NS_FATAL_ERROR("UET: node " << l.to->GetId() << ", the NIC of GPU " << gpu->GetId() << ", has " << up.size()
+						<< " links into the network. Only one is supported.");
+				}
+				if (l.bps < up[0].bps){
+					NS_FATAL_ERROR("UET: GPU " << gpu->GetId() << " reaches its NIC (node " << l.to->GetId() << ") at " << l.bps / 1e9
+						<< " Gbps, slower than the NIC's port at " << up[0].bps / 1e9 << " Gbps. That link is not simulated over"
+						" UET, so the run would be too fast.");
+				}
+				auto known = portOfNic.find(l.to->GetId());
+				if (known == portOfNic.end()){
+					known = portOfNic.emplace(l.to->GetId(), static_cast<uint32_t>(ports.size())).first;
+					ports.push_back({up[0], l.delayPs});
+				}
+				mine.insert(known->second);
 			}
-			Take(links[0], "the network link of GPU " + std::to_string(id), spec.hostLinkGbps, spec.hostLinkDelayNs);
-			std::vector<uint32_t>& below = gpusOf[links[0].to->GetId()];
-			if (below.empty()) leaves.push_back(links[0].to);
-			below.push_back(id);
+			if (mine.size() != 1){
+				NS_FATAL_ERROR("UET: GPU " << gpu->GetId() << " has " << mine.size() << " ports into the network. Each GPU needs"
+					" exactly one: several network planes are not supported yet.");
+			}
+			m_portOf[gpu->GetId()] = *mine.begin();
 		}
-		spec.hosts = gpus.GetN();
-		spec.hostsPerLeaf = leaves.empty() ? 0 : gpusOf[leaves[0]->GetId()].size();
 
-		// htsim puts host h on leaf h / hostsPerLeaf, and joins every leaf to every spine alike.
-		std::set<uint32_t> spines;
-		for (const Ptr<SwitchNode>& leaf : leaves){
-			const std::vector<uint32_t>& below = gpusOf[leaf->GetId()];
-			if (below.size() != spec.hostsPerLeaf){
-				NS_FATAL_ERROR("UET: switch " << leaf->GetId() << " has " << below.size() << " GPUs and switch "
-					<< leaves[0]->GetId() << " has " << spec.hostsPerLeaf << ". htsim needs the same number on every leaf.");
-			}
-			for (uint32_t id : below) m_hostOf.emplace(id, static_cast<uint32_t>(m_hostOf.size()));
-
-			std::map<uint32_t, uint32_t> cables; // spine node id -> links from this leaf
-			for (const SwitchLink& up : LinksToSwitches(leaf)){
-				if (gpusOf.count(up.to->GetId())){
-					NS_FATAL_ERROR("UET: switches " << leaf->GetId() << " and " << up.to->GetId() << " both have GPUs and are"
-						" linked directly; htsim's leaves meet only at spines.");
-				}
-				Take(up, "an uplink of switch " + std::to_string(leaf->GetId()), spec.uplinkGbps, spec.uplinkDelayNs);
-				++cables[up.to->GetId()];
-			}
-			if (leaf == leaves[0]){
-				for (const auto& c : cables){
-					spines.insert(c.first);
-					spec.cablesPerSpine = c.second;
-					spec.uplinksPerLeaf += c.second;
-				}
-			}
-			bool regular = cables.size() == spines.size();
-			for (const auto& c : cables) regular = regular && spines.count(c.first) && c.second == spec.cablesPerSpine;
-			if (!regular){
-				NS_FATAL_ERROR("UET: switch " << leaf->GetId() << " is not joined to every spine by the same number of links"
-					" as the other leaves, which htsim needs.");
+		// Number the switches tier by tier, outwards from the ports.
+		uet::FabricSpec spec;
+		spec.hosts = static_cast<uint32_t>(ports.size());
+		std::map<uint32_t, uint32_t> number; // switch node id -> node number in spec
+		std::vector<Ptr<Node>> order;
+		auto add = [&](Ptr<Node> sw){
+			if (number.emplace(sw->GetId(), spec.hosts + static_cast<uint32_t>(order.size())).second) order.push_back(sw);
+		};
+		for (uint32_t p = 0; p < ports.size(); ++p){
+			add(ports[p].link.to);
+			spec.links.push_back({p, number.at(ports[p].link.to->GetId()), ports[p].link.bps, ports[p].link.delayPs + ports[p].legPs});
+		}
+		std::set<uint32_t> done; // channels between switches, each met from both ends
+		for (size_t i = 0; i < order.size(); ++i){
+			for (const LinkEnd& l : LinksToSwitches(order[i])){
+				add(l.to);
+				if (done.insert(l.channel).second)
+					spec.links.push_back({number.at(order[i]->GetId()), number.at(l.to->GetId()), l.bps, l.delayPs});
 			}
 		}
-		for (const Ptr<SwitchNode>& leaf : leaves){
-			for (const SwitchLink& up : LinksToSwitches(leaf)){
-				if (LinksToSwitches(up.to).size() != leaves.size() * spec.cablesPerSpine){
-					NS_FATAL_ERROR("UET: switch " << up.to->GetId() << " links to more than the leaves, so the network has"
-						" more than two tiers; only two are supported.");
-				}
-			}
-		}
+		spec.switches = static_cast<uint32_t>(order.size());
 		return spec;
 	}
 
 	Ptr<FabricConnection> UetTransport::Connect(Ptr<Node> src, Ptr<Node> dst, uint32_t maxMsgsInFlight,
-			uet::Connection::BytesCallback onBytes){
-		uet::Connection* conn = m_net->Connect(m_hostOf.at(src->GetId()), m_hostOf.at(dst->GetId()), std::move(onBytes));
+			uet::Connection::BytesCallback onBytes, bool prioritised){
+		const uint32_t from = m_portOf.at(src->GetId());
+		const uint32_t to = m_portOf.at(dst->GetId());
+		uet::Connection* conn = nullptr;
+		try {
+			conn = m_net->Connect(from, to, std::move(onBytes), prioritised);
+		} catch (const std::invalid_argument& e){
+			NS_FATAL_ERROR("UET: the schedule sends from GPU " << src->GetId() << " to GPU " << dst->GetId() << " over the"
+				" network, but " << e.what() << ".");
+		}
 		conn->SetMaxMessagesInFlight(maxMsgsInFlight);
 		++m_connections;
 		return Create<UetConnection>(conn);
@@ -133,10 +144,9 @@ namespace ns3 {
 
 	void UetTransport::PrintReport(std::ostream& os) const {
 		const uet::TransportStats s = GetStats();
-		os << "UET fabric: " << m_spec.hosts << " ports on " << m_spec.hosts / m_spec.hostsPerLeaf << " leaves, "
-			<< m_spec.uplinksPerLeaf / m_spec.cablesPerSpine << " spines x " << m_spec.cablesPerSpine << " link(s), "
-			<< m_spec.hostLinkGbps << " Gbps, " << m_spec.hostsPerLeaf / m_spec.uplinksPerLeaf << ":1 oversubscribed; "
-			<< m_connections << " connections" << std::endl;
+		os << "UET fabric: " << m_spec.hosts << " ports, " << m_spec.switches << " switches, "
+			<< m_spec.links.size() - m_spec.hosts << " links between switches; base round trip "
+			<< m_net->GetBaseRttPs() / 1000 << " ns; " << m_connections << " connections" << std::endl;
 		os << "UET packets: " << s.newPackets << " sent, " << s.retransmits << " retransmitted, " << s.nacks
 			<< " trimmed (NACKs), " << s.ecnMarked << " ECN-marked, " << s.outOfOrder << " arrived out of order, "
 			<< s.duplicates << " duplicates" << std::endl;

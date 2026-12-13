@@ -588,6 +588,7 @@ namespace ns3 {
 			Time GetSendOverhead() const { return m_sendOverhead; }
 			uint32_t GetSendCredits() const { return m_sendCredits; }
 			Time GetCreditPostDelay() const { return m_creditPostDelay; }
+			bool GetCreditHighPrio() const { return m_creditHighPrio; }
 			Time GetP2pCreditDelay() const { return m_p2pCreditDelay; }
 			uint32_t GetProtoChunkBytes() const { return m_protoChunkBytes; }
 			bool GetHonorNetDeps() const { return m_honorNetDeps; }
@@ -722,6 +723,7 @@ namespace ns3 {
 			// link). 0 credits is the earlier behaviour (only the ack-freed MaxMsgsInFlight window).
 			uint32_t m_sendCredits = 2;
 			Time m_creditPostDelay = Seconds(0);
+			bool m_creditHighPrio = true;    // CreditHighPrio attribute
 			Time m_p2pCreditDelay = Seconds(0);
 			// Threadblocks that must reach the barrier before it releases: those with at least
 			// one step, since a zero-step threadblock never completes a step and so could never

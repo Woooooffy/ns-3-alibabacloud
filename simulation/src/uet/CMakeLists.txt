@@ -10,9 +10,10 @@ if(${NS3_STATIC} OR ${NS3_MONOLIB})
   message(FATAL_ERROR "src/uet supports only ns-3's default shared-library build")
 endif()
 
-# The part of htsim that UEC connections over a fat tree need. Not built through htsim's own
-# CMakeLists.txt: that compiles with -fPIE, which cannot go into a shared library on Linux, and
-# leaves a link in its source directory.
+# The part of htsim that UEC connections need: its transport, queues and links. The network is put
+# together in model/htsim-fabric.cc. Not built through htsim's own CMakeLists.txt: that compiles
+# with -fPIE, which cannot go into a shared library on Linux, and leaves a link in its source
+# directory.
 set(htsim_files
     aeolusqueue.cpp
     buffer_reps.cpp
@@ -48,10 +49,6 @@ set(htsim_files
     uec_mp.cpp
     uec_pdcses.cpp
     uecpacket.cpp
-    datacenter/connection_matrix.cpp
-    datacenter/fat_tree_switch.cpp
-    datacenter/fat_tree_topology.cpp
-    datacenter/firstfit.cpp
 )
 set(htsim_sources)
 foreach(file ${htsim_files})
@@ -63,7 +60,9 @@ endforeach()
 # binary and give the process two copies.
 #
 # htsim needs assert() in every build type, is tested at -O3, and is not warning-free.
-add_library(uet-htsim OBJECT ${htsim_sources} model/uet-network.cc)
+add_library(
+  uet-htsim OBJECT ${htsim_sources} model/uet-network.cc model/htsim-fabric.cc
+)
 target_include_directories(uet-htsim PRIVATE ${htsim} ${htsim}/datacenter)
 target_compile_options(uet-htsim PRIVATE -O3 -UNDEBUG -w)
 set_target_properties(

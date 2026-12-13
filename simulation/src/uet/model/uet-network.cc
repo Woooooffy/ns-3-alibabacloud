@@ -1,10 +1,9 @@
-// The only file that includes uet-htsim. It includes nothing of ns-3: htsim's headers say
-// `using namespace std` and declare Packet, Queue and Switch globally.
+// This and htsim-fabric.* are the only files that include uet-htsim. They include nothing of ns-3:
+// htsim's headers say `using namespace std` and declare Packet, Queue and Switch globally.
 #include "uet-network.h"
 
 #include "eventlist.h"
-#include "fat_tree_switch.h"
-#include "fat_tree_topology.h"
+#include "htsim-fabric.h"
 #include "network.h"
 #include "uec.h"
 #include "uec_mp.h"
@@ -50,59 +49,56 @@ namespace uet
 {
 
 // ---------------------------------------------------------------------------------------------
-// LeafSpineSpec
+// FabricSpec
 // ---------------------------------------------------------------------------------------------
 
-// The loader reports these by calling exit(1) or assert, so they are checked here first.
 std::string
-LeafSpineSpec::Check() const
+FabricSpec::Check() const
 {
     std::ostringstream why;
-    if (hosts == 0 || hostsPerLeaf == 0 || uplinksPerLeaf == 0 || cablesPerSpine == 0)
+    const uint32_t nodes = hosts + switches;
+    std::vector<uint32_t> cables(nodes, 0);
+    uint64_t hostBps = 0;
+    if (hosts < 2 || switches == 0)
     {
-        why << "a host, port or cable count is zero";
+        why << "it has " << hosts << " hosts and " << switches << " switches";
+        return why.str();
     }
-    else if (hostLinkGbps == 0 || uplinkGbps == 0 || hostLinkDelayNs == 0 || uplinkDelayNs == 0)
+    for (const Link& l : links)
     {
-        why << "a link speed (whole Gbps) or delay (whole ns) is zero";
+        if (l.a >= nodes || l.b >= nodes || l.a == l.b || (l.a < hosts && l.b < hosts))
+        {
+            why << "a link joins nodes " << l.a << " and " << l.b << "; it must join a switch to a host"
+                << " or to another switch";
+            return why.str();
+        }
+        if (l.bps == 0)
+        {
+            why << "the link between nodes " << l.a << " and " << l.b << " has no speed";
+            return why.str();
+        }
+        ++cables[l.a];
+        ++cables[l.b];
+        if (l.a < hosts || l.b < hosts)
+        {
+            if (hostBps != 0 && l.bps != hostBps)
+            {
+                why << "hosts' links run at " << hostBps / 1e9 << " and " << l.bps / 1e9
+                    << " Gbps; congestion control is set up for one speed";
+                return why.str();
+            }
+            hostBps = l.bps;
+        }
     }
-    else if (hosts % hostsPerLeaf != 0)
+    for (uint32_t h = 0; h < hosts; ++h)
     {
-        why << hosts << " hosts do not fill leaves of " << hostsPerLeaf;
+        if (cables[h] != 1)
+        {
+            why << "host " << h << " has " << cables[h] << " links; one is supported";
+            return why.str();
+        }
     }
-    else if (hosts == hostsPerLeaf)
-    {
-        why << "there is only one leaf, so no spine tier";
-    }
-    else if (uplinksPerLeaf % cablesPerSpine != 0)
-    {
-        why << uplinksPerLeaf << " uplinks per leaf do not split into bundles of " << cablesPerSpine;
-    }
-    else if (hostLinkGbps != uplinkGbps)
-    {
-        why << "uplinks run at " << uplinkGbps << " Gbps and host links at " << hostLinkGbps
-            << " Gbps; htsim's loader needs them equal";
-    }
-    else if (hostsPerLeaf % uplinksPerLeaf != 0)
-    {
-        why << hostsPerLeaf << " host ports over " << uplinksPerLeaf
-            << " uplinks is not a whole oversubscription ratio";
-    }
-    return why.str();
-}
-
-std::string
-LeafSpineSpec::ToHtsim() const
-{
-    const uint32_t leaves = hosts / hostsPerLeaf;
-    std::ostringstream s;
-    s << "Nodes " << hosts << "\nTiers 2\nPodsize " << hosts << "\n\nTier 0\nDownlink_speed_Gbps "
-      << hostLinkGbps << "\nRadix_Down " << hostsPerLeaf << "\nRadix_Up " << uplinksPerLeaf
-      << "\nOversubscribed " << hostsPerLeaf / uplinksPerLeaf << "\nDownlink_Latency_ns "
-      << hostLinkDelayNs << "\n\nTier 1\nDownlink_speed_Gbps " << uplinkGbps << "\nRadix_Down "
-      << leaves * cablesPerSpine << "\nBundle " << cablesPerSpine << "\nDownlink_Latency_ns "
-      << uplinkDelayNs << "\n";
-    return s.str();
+    return "";
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -195,7 +191,7 @@ class UetNetwork::Impl
 
     Impl(const Config& config, HostClock& clock);
 
-    Connection* Connect(uint32_t src, uint32_t dst, Connection::BytesCallback onBytes);
+    Connection* Connect(uint32_t src, uint32_t dst, Connection::BytesCallback onBytes, bool prioritised);
 
     // What htsim events leave behind for the host, kept in the order it happened.
     struct Notice
@@ -208,11 +204,9 @@ class UetNetwork::Impl
     HtsimState m_state;
     HostClock& m_clock;
     EventList& m_events;
-    simtime_picosec m_rtt = 0;
     linkspeed_bps m_linkspeed = 0;
     uint32_t m_paths;
-    std::unique_ptr<FatTreeTopologyCfg> m_cfg;
-    std::unique_ptr<FatTreeTopology> m_topo;
+    std::unique_ptr<HtsimFabric> m_fabric;
     std::vector<std::unique_ptr<UecNIC>> m_nics;
     std::vector<std::unique_ptr<Conn>> m_conns;
     std::deque<Notice> m_notices;
@@ -225,7 +219,6 @@ class UetNetwork::Impl
 
   private:
     void Configure(const Config& config);
-    Route* RouteToLeaf(uint32_t host);
     void Wake();
 
     static constexpr uint64_t NOT_ARMED = std::numeric_limits<uint64_t>::max();
@@ -392,16 +385,17 @@ UetNetwork::Impl::Conn::Conn(Impl& net,
                                        *net.m_nics[dst],
                                        1);
     m_sink->setFlowId(flow);
-    m_src->initNscc(0, net.m_rtt);
+    m_src->initNscc(0, net.m_fabric->GetBaseRtt());
     m_src->setDst(dst);
     m_src->setName("Uec_" + std::to_string(src) + "_" + std::to_string(dst));
     m_sink->setSrc(src);
-    m_src->connectPort(0, *net.RouteToLeaf(src), *net.RouteToLeaf(dst), *m_sink, TRIGGER_START);
-    auto leafOf = [&](uint32_t host) {
-        return net.m_topo->switches_lp[net.m_cfg->HOST_POD_SWITCH(host)];
-    };
-    leafOf(src)->addHostPort(src, flow, m_src->getPort(0));
-    leafOf(dst)->addHostPort(dst, flow, m_sink->getPort(0));
+    m_src->connectPort(0,
+                       *net.m_fabric->RouteIn(src),
+                       *net.m_fabric->RouteIn(dst),
+                       *m_sink,
+                       TRIGGER_START);
+    net.m_fabric->AddFlow(src, flow, m_src->getPort(0));
+    net.m_fabric->AddFlow(dst, flow, m_sink->getPort(0));
 }
 
 void
@@ -519,13 +513,6 @@ UetNetwork::Impl::Configure(const Config& config)
     UecSrc::_mtu = Packet::data_packet_size();
     UecSrc::_mss = UecSrc::_mtu - UecSrc::_hdr_size;
 
-    FatTreeSwitch::set_strategy(FatTreeSwitch::ECMP);
-    FatTreeSwitch::_ar_sticky = FatTreeSwitch::PER_PACKET;
-    FatTreeSwitch::_sticky_delta = timeFromUs(10.0f);
-    FatTreeSwitch::_ecn_threshold_fraction = 0.5;
-    FatTreeSwitch::_disable_trim = false;
-    FatTreeSwitch::_trim_size = 64;
-
     // -sender_cc_only. Without it htsim_uec also turns on receiver-side control when the fabric is
     // oversubscribed.
     UecSrc::_sender_based_cc = true;
@@ -534,49 +521,29 @@ UetNetwork::Impl::Configure(const Config& config)
 
     m_events.setEndtime(0); // none: the host decides when the simulation is over
 
-    std::istringstream topology(config.topology.ToHtsim());
-    m_cfg = std::make_unique<FatTreeTopologyCfg>(topology, 0, COMPOSITE, FAIR_PRIO);
-    m_linkspeed = speedFromGbps(config.topology.hostLinkGbps);
+    m_fabric = std::make_unique<HtsimFabric>(config.fabric, m_events);
+    m_linkspeed = m_fabric->GetHostSpeed();
+    const simtime_picosec rtt = m_fabric->GetBaseRtt();
 
-    // calculate_rtt, calculate_bdp_pkt
-    m_rtt = 2 * m_cfg->get_diameter_latency() +
-            (Packet::data_packet_size() * 8 / speedAsGbps(m_linkspeed) * m_cfg->get_diameter() *
-             1000) +
-            (UecBasePacket::get_ack_size() * 8 / speedAsGbps(m_linkspeed) * m_cfg->get_diameter() *
-             1000);
+    // calculate_bdp_pkt
     const uint32_t bdpPkts =
-        ceil((timeAsSec(m_rtt) * (m_linkspeed / 8)) / (double)Packet::data_packet_size());
+        ceil((timeAsSec(rtt) * (m_linkspeed / 8)) / (double)Packet::data_packet_size());
 
     const mem_b queue = memFromPkt(bdpPkts); // one bandwidth-delay product, the trimming default
-    m_cfg->set_queue_sizes(queue);
     UecSrc::_min_rto = timeFromUs(15 + queue * 6.0 * 8 * 1000000 / m_linkspeed);
-    m_cfg->set_ecn_parameters(true,
-                              true,
-                              memFromPkt(ceil(bdpPkts * 0.2)),
-                              memFromPkt(ceil(bdpPkts * 0.8)));
-
-    m_topo = std::make_unique<FatTreeTopology>(m_cfg.get(), nullptr, &m_events, nullptr);
-    UecSrc::initNsccParams(m_rtt, m_linkspeed, 0, -1, true);
-    for (uint32_t h = 0; h < m_cfg->no_of_nodes(); ++h)
+    m_fabric->AddQueues(queue, memFromPkt(ceil(bdpPkts * 0.2)), memFromPkt(ceil(bdpPkts * 0.8)));
+    UecSrc::initNsccParams(rtt, m_linkspeed, 0, -1, true);
+    for (uint32_t h = 0; h < config.fabric.hosts; ++h)
     {
         m_nics.push_back(std::make_unique<UecNIC>(h, m_events, m_linkspeed, 1));
     }
 }
 
-Route*
-UetNetwork::Impl::RouteToLeaf(uint32_t host)
-{
-    const uint32_t leaf = m_cfg->HOST_POD_SWITCH(host);
-    BaseQueue* queue = m_topo->queues_ns_nlp[host][leaf][0];
-    auto* route = new Route(); // held by htsim for the life of the connection
-    route->push_back(queue);
-    route->push_back(m_topo->pipes_ns_nlp[host][leaf][0]);
-    route->push_back(queue->getRemoteEndpoint());
-    return route;
-}
-
 Connection*
-UetNetwork::Impl::Connect(uint32_t src, uint32_t dst, Connection::BytesCallback onBytes)
+UetNetwork::Impl::Connect(uint32_t src,
+                          uint32_t dst,
+                          Connection::BytesCallback onBytes,
+                          bool prioritised)
 {
     if (src == dst || src >= m_nics.size() || dst >= m_nics.size())
     {
@@ -584,8 +551,17 @@ UetNetwork::Impl::Connect(uint32_t src, uint32_t dst, Connection::BytesCallback 
                                     std::to_string(dst) + " in a fabric of " +
                                     std::to_string(m_nics.size()) + " hosts");
     }
+    if (!m_fabric->HasRoute(src, dst))
+    {
+        throw std::invalid_argument("no path joins host " + std::to_string(src) + " and host " +
+                                    std::to_string(dst));
+    }
     HtsimState::Scope scope(m_state);
     const flowid_t flow = m_conns.size() + 1;
+    if (prioritised)
+    {
+        m_fabric->Prioritise(flow);
+    }
     m_conns.push_back(std::make_unique<Conn>(*this, src, dst, flow, std::move(onBytes)));
     return m_conns.back().get();
 }
@@ -671,7 +647,7 @@ UetNetwork::UetNetwork(const Config& config, HostClock& clock)
         throw std::logic_error("uet-htsim keeps its state in static variables, so a process can "
                                "hold only one UetNetwork");
     }
-    const std::string why = config.topology.Check();
+    const std::string why = config.fabric.Check();
     if (!why.empty())
     {
         throw std::invalid_argument("uet-htsim cannot build this fabric: " + why);
@@ -683,9 +659,12 @@ UetNetwork::UetNetwork(const Config& config, HostClock& clock)
 UetNetwork::~UetNetwork() = default;
 
 Connection*
-UetNetwork::Connect(uint32_t srcHost, uint32_t dstHost, Connection::BytesCallback onBytes)
+UetNetwork::Connect(uint32_t srcHost,
+                    uint32_t dstHost,
+                    Connection::BytesCallback onBytes,
+                    bool prioritised)
 {
-    return m_impl->Connect(srcHost, dstHost, std::move(onBytes));
+    return m_impl->Connect(srcHost, dstHost, std::move(onBytes), prioritised);
 }
 
 TransportStats
@@ -705,6 +684,18 @@ UetNetwork::GetStats() const
         t.duplicates += rx.duplicates;
     }
     return t;
+}
+
+uint64_t
+UetNetwork::GetBaseRttPs() const
+{
+    return m_impl->m_fabric->GetBaseRtt();
+}
+
+uint32_t
+UetNetwork::CountUnequalChoices() const
+{
+    return m_impl->m_fabric->CountUnequalChoices();
 }
 
 uint64_t

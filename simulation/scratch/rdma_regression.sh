@@ -14,10 +14,14 @@
 #   simulation/rebuild.sh
 #
 # Build both trees with the same profile.
+#
+# Where a default has changed on purpose since the baseline, NEW_DEFAULTS puts it back in this tree
+# only, as ns-3's NS_ATTRIBUTE_DEFAULT. From a baseline before 2026-12-14:
+#   NEW_DEFAULTS="ns3::CollectivesApplication::CreditHighPrio=false" scratch/rdma_regression.sh ...
 set -uo pipefail
 
 new="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-[[ $# == 1 ]] || { sed -n '2,17s/^# \{0,1\}//p' "${BASH_SOURCE[0]}" >&2; exit 2; }
+[[ $# == 1 ]] || { sed -n '2,21s/^# \{0,1\}//p' "${BASH_SOURCE[0]}" >&2; exit 2; }
 old="$(cd "$1" && pwd -P)" || exit 2
 [[ -d "$old/simulation" ]] && old="$old/simulation"
 [[ "$old" != "$new" ]] || { echo "The baseline is this tree itself." >&2; exit 2; }
@@ -49,7 +53,8 @@ run() { # <tree> <output directory> <scratch name> <options>: everything the run
     bin="$(binary "$tree" "$1")"; shift
     rm -rf "$out"; mkdir -p "$out"
     [[ -n "$bin" ]] || { echo "not built" >"$out/stderr"; return 1; }
-    perl -e 'alarm shift; exec @ARGV' "$limit" "$bin" --label="$label" "$@" >"$out/stdout.raw" 2>"$out/stderr"
+    NS_ATTRIBUTE_DEFAULT="$([[ $tree == "$new" ]] && echo "${NEW_DEFAULTS:-}")" \
+        perl -e 'alarm shift; exec @ARGV' "$limit" "$bin" --label="$label" "$@" >"$out/stdout.raw" 2>"$out/stderr"
     local code=$?
     [[ $code != 142 ]] || echo "still running after $limit s" >>"$out/stderr" # 128 + SIGALRM
     sed "s|$tree|<tree>|g" "$out/stdout.raw" >"$out/stdout"

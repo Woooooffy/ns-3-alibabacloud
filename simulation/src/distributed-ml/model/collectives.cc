@@ -22,6 +22,8 @@
 #define MSCCL_RDMA_SPORT_BASE 20000
 #define MSCCL_RDMA_DPORT 21000
 #define MSCCL_RDMA_PG 3
+// The switches' strict-priority class, which ACKs use too: ahead of all data, never paused.
+#define MSCCL_RDMA_CONTROL_PG 0
 // One SendCredits credit on the wire: NCCL's clear-to-send, an inline RDMA write of one
 // ncclIbSendFifo element (net_ib.cc, ncclIbPostFifo), 64 bytes.
 #define MSCCL_CREDIT_BYTES 64
@@ -668,7 +670,7 @@ namespace ns3 {
 			peerApp->GetRdmaDriver()->m_rdma->m_maxMsgsInFlight,
 			[this, peer, lane](const uint8_t* /*payload*/, uint32_t sz){
 				OnCreditBytes(peer, lane, sz);
-			});
+			}, m_app->GetCreditHighPrio());
 	}
 
 	// One persistent qp for a whole multicast tree. What differs from SetupRdmaSendPeer:
@@ -810,7 +812,7 @@ namespace ns3 {
 	//
 	// The way back mirrors NCCL. Over RDMA the receiver's proxy, once the GPU has freed the slot,
 	// posts the next receive and writes a 64-byte clear-to-send into the sender's FIFO, on the
-	// connection's own QP and so in the data's traffic class: here, CreditPostDelay after the
+	// connection's own QP: here, CreditPostDelay after the
 	// recv completes, a MSCCL_CREDIT_BYTES message on the receiver's credit qp for this
 	// connection lane, scheduled and routed like any data. Over a direct link (P2P), the receiver
 	// GPU's head update is a store the sender's GPU polls: here, P2pCreditDelay later, straight
@@ -851,9 +853,9 @@ namespace ns3 {
 
 	// NCCL returns the clear-to-send on the reverse direction of the data QP. A simulated qp is
 	// one-way, so the receiver gets a qp of its own back to this sender, one per connection lane:
-	// same priority group as the data, a sport of the receiver's own (its node-global counter,
-	// so the (sender ip, sport, pg) rx-qp key stays unique), on the receiver's NIC for the lane
-	// as the data qp picks it. Acked like data. No flow id routes credits: they go by ECMP, which
+	// in the control class with CreditHighPrio and the data's otherwise, with a sport of the
+	// receiver's own (its node-global counter, so the (sender ip, sport, pg) rx-qp key stays
+	// unique), on the receiver's NIC for the lane as the data qp picks it. Acked like data. No flow id routes credits: they go by ECMP, which
 	// with flow ids on takes a header saying so (NeedsFlowIdHeader).
 	//
 	// A receiver keeps one FIFO per sender lane, whichever connection fills it: a tree's bytes
@@ -878,12 +880,13 @@ namespace ns3 {
 			DynamicCast<CollectivesApplication>(NodeList::GetNode(static_cast<uint32_t>(peer))->GetApplication(0));
 		MscclChannel* peerChan = peerApp->GetChannel(m_id);
 		const uint16_t sport = static_cast<uint16_t>(MSCCL_RDMA_SPORT_BASE + peerApp->AllocateRdmaSport());
+		const uint16_t pg = peerApp->GetCreditHighPrio() ? MSCCL_RDMA_CONTROL_PG : MSCCL_RDMA_PG;
 		const Ipv4Address peerIp = peerApp->GetMyIp();       // the credit qp's source
 		const Ipv4Address myIpAtPeer = peerApp->GetPeerIp(myId); // ...and destination
 
 		// This end's rx qp, with SetupRdmaSendPeer's parameter mapping and the roles swapped.
 		Ptr<RdmaRxQueuePair> rxQp = m_app->GetRdmaDriver()->m_rdma->GetRxQp(
-			myIpAtPeer.Get(), peerIp.Get(), MSCCL_RDMA_DPORT, sport, MSCCL_RDMA_PG, true);
+			myIpAtPeer.Get(), peerIp.Get(), MSCCL_RDMA_DPORT, sport, pg, true);
 		rxQp->m_perPktFn = [this, peer, lane](const uint8_t* /*payload*/, uint32_t sz, uint64_t /*seqOffset*/){
 			OnCreditBytes(peer, lane, sz);
 		};
@@ -900,7 +903,7 @@ namespace ns3 {
 		}
 
 		Ptr<RdmaQueuePair> creditQp = peerApp->GetRdmaDriver()->AddQueuePair(
-			static_cast<uint32_t>(peer), static_cast<uint32_t>(myId), /* tag */ 0, /* size */ 0, MSCCL_RDMA_PG,
+			static_cast<uint32_t>(peer), static_cast<uint32_t>(myId), /* tag */ 0, /* size */ 0, pg,
 			peerIp, myIpAtPeer, sport, MSCCL_RDMA_DPORT,
 			peerApp->GetPeerWin(myId), peerApp->GetPeerBaseRtt(myId), MSCCL_FLOW_ID_NONE, Callback<void>(), Callback<void>(),
 			nullptr, /* autoClose */ false, nic);
@@ -1378,8 +1381,8 @@ namespace ns3 {
 					"returns a credit once its recv of an op completes (posted, and its bytes landed); "
 					"an ACK does not free one. An rcs op's slices share their op's credit. RDMA: the "
 					"credit is a 64-byte message on a qp of the receiver's own back to the sender, "
-					"posted CreditPostDelay after the recv completes, in the data's priority group "
-					"(NCCL's clear-to-send); the gate is at the sender's qp, after the SendOverhead, "
+					"posted CreditPostDelay after the recv completes, as NCCL's clear-to-send "
+					"(CreditHighPrio sets its class); the gate is at the sender's qp, after the SendOverhead, "
 					"and the send step still completes on posting. A multicast tree with aggregated "
 					"acks starts an op once its slowest receiver has returned the credit; a UD tree "
 					"is not gated. Direct link: the credit reaches the sender P2pCreditDelay after the "
@@ -1398,6 +1401,15 @@ namespace ns3 {
 					TimeValue(Seconds(0)),
 					MakeTimeAccessor(&CollectivesApplication::m_creditPostDelay),
 					MakeTimeChecker(Seconds(0)))
+				.AddAttribute(
+					"CreditHighPrio",
+					"With SendCredits: switches forward credits ahead of all data, as Meta's clusters do "
+					"with NCCL's clear-to-send (Gangidi et al., SIGCOMM '24, 5.2.2). At the sending NIC "
+					"a credit still takes its turn among the node's connections. False puts credits in "
+					"the data's class, as stock NCCL does.",
+					BooleanValue(true),
+					MakeBooleanAccessor(&CollectivesApplication::m_creditHighPrio),
+					MakeBooleanChecker())
 				.AddAttribute(
 					"P2pCreditDelay",
 					"With SendCredits, direct links: how long after the receiver's recv of an op "

@@ -27,13 +27,23 @@ namespace ns3
 	std::ostream& GPU::DumpAlgo(std::ostream& oss){
 		return oss << m_algo;
 	}
+	// Asked for only when no network path leads to `peer` (HasPeerIpAddr), so without a direct link
+	// the schedule joins two GPUs that this topology does not.
+	static void CheckLinked(uint32_t id, int16_t peer, const std::vector<Ptr<NetDevice>>& devices){
+		if (devices.empty())
+			NS_FATAL_ERROR("The schedule connects GPU " << id << " and GPU " << peer << ", but this topology has neither"
+				" a network path nor a direct link between them.");
+	}
+
 	Ptr<NetDevice> GPU::GetSendDevicePeer(int16_t peer, int ind){
 		auto& devices = m_sendDevicePeer[peer];
+		CheckLinked(GetId(), peer, devices);
 		// TODO consider other assignment policies
 		return devices.at(ind % devices.size());
 	}
 	Ptr<NetDevice> GPU::GetRecvDevicePeer(int16_t peer, int ind){
 		auto& devices = m_recvDevicePeer[peer];
+		CheckLinked(GetId(), peer, devices);
 		return devices.at(ind % devices.size());
 	}
 	Address GPU::GetPeerAddr(int16_t peer, int ind){

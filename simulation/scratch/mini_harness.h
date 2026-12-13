@@ -326,6 +326,9 @@ struct Options {
     uint32_t sendCredits = 2;
     int64_t creditPostNs = 0;
     int64_t p2pCreditNs = 0;
+    // Switches forward credits ahead of data, over RDMA and UET alike (CollectivesApplication's
+    // CreditHighPrio). 0 is the model before 2026-12-14: credits in the data's class.
+    bool creditHighPrio = true;
     // Reliability of switch-multicast connections (schedules with <tb send="a,b,...">); inert
     // otherwise. agg: every receiver acks, the sender advances on the slowest one. ud: no acks
     // on the multicast connection (unicast keeps them), loss unrecoverable. --l2Ack=0 removes
@@ -377,6 +380,7 @@ struct Options {
         cmd.AddValue("sendOverheadNs", "Per-message send overhead in ns: each message reaches the NIC this long after its send is posted (concurrently for messages posted together; ACKs never pay it). Negative = the scratch's derived value, where it has one", sendOverheadNs);
         cmd.AddValue("sendCredits", "Ops a connection lane may have outstanding until its receiver consumes them (MSCCL's FIFO: 2); 0 = no such limit", sendCredits);
         cmd.AddValue("creditPostNs", "With --sendCredits, RDMA: ns from the receiver consuming an op to its posting the 64-byte credit message (whose network trip is simulated)", creditPostNs);
+        cmd.AddValue("creditHighPrio", "With --sendCredits: switches forward credits ahead of data (0 = in the data's class)", creditHighPrio);
         cmd.AddValue("p2pCreditNs", "With --sendCredits, direct links: ns from the receiver consuming an op to the sender seeing the credit", p2pCreditNs);
         cmd.AddValue("fusedSlices", "Slices an rcs step forwards each sub-transfer in, each once fully landed (2 = MSCCL kernel, 1 = store-and-forward)", fusedSlices);
         cmd.AddValue("syncBlocks", "Barrier all threadblocks at each gridOffset iteration boundary (inert unless --protoChunkBytes makes nLoops > 1)", syncBlocks);
@@ -565,6 +569,8 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
             << " must be >= 0.");
     app_helper.SetAttribute("SendCredits", UintegerValue(opt.sendCredits));
     app_helper.SetAttribute("CreditPostDelay", TimeValue(NanoSeconds(opt.creditPostNs)));
+    // Set only to turn it off, so that an NS_ATTRIBUTE_DEFAULT still reaches a run without the flag.
+    if (!opt.creditHighPrio) app_helper.SetAttribute("CreditHighPrio", BooleanValue(false));
     app_helper.SetAttribute("P2pCreditDelay", TimeValue(NanoSeconds(opt.p2pCreditNs)));
     app_helper.SetAttribute("NicSelection", StringValue(
         opt.nicSel == "schedule" ? "SCHEDULED" : (opt.nicSel == "merged" ? "MERGED" : "ROUND_ROBIN")));
@@ -765,9 +771,12 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
     std::cout << "Remote deps (remotedep/remotenotify): " << (opt.remoteDeps ? "honored" : "skipped") << std::endl;
     std::cout << "Send overhead: " << opt.sendOverheadNs << " ns per message"
               << (opt.sendOverheadNs ? " (on posting, before the NIC; ACKs exempt)" : " (none)") << std::endl;
+    BooleanValue creditHighPrio;
+    apps.Get(0)->GetAttribute("CreditHighPrio", creditHighPrio);
     if (opt.sendCredits)
         std::cout << "Send credits: " << opt.sendCredits << " ops per connection lane; RDMA credit posted "
-                  << opt.creditPostNs << " ns after the receiver consumes an op (64 B, data class), direct-link "
+                  << opt.creditPostNs << " ns after the receiver consumes an op (64 B, "
+                  << (creditHighPrio.Get() ? "ahead of data at switches" : "data class") << "), direct-link "
                   << "credit back after " << opt.p2pCreditNs << " ns" << std::endl;
     else
         std::cout << "Send credits: none (only the ack-freed in-flight window)" << std::endl;

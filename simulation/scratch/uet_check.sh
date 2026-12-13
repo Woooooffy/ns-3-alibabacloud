@@ -28,8 +28,9 @@ failed=0
 
 # against_stock <our htsim log> <exact|near>: runs $work/t.cm on $work/t.topo in htsim_uec and compares
 against_stock() {
+    local gbps; gbps="$(awk '/Downlink_speed_Gbps/ {print $2; exit}' "$work/t.topo")"
     # in $work, because it leaves an idmap.txt where it runs
-    (cd "$work" && build/datacenter/htsim_uec -sender_cc_only -linkspeed 100000 -end 100000 \
+    (cd "$work" && build/datacenter/htsim_uec -sender_cc_only -linkspeed "$gbps"000 -end 100000 \
         -topo "$work/t.topo" -tm "$work/t.cm" -o "$work/htsim.dat") >"$work/stock.log" 2>&1
     python3 - "$work/stock.log" "$1" "$2" <<'PY' || failed=1
 import re, sys
@@ -65,14 +66,27 @@ compare() {
 }
 
 compare incast exact
+for fabric in mini bundled threetier; do
+    for seed in 1 2; do compare random exact --fabric=$fabric --seed=$seed; done
+done
 compare ring exact --ps=1
 compare ring near
+
+# The 256-GPU pod network as it is wired, which htsim_uec cannot build.
+"$bin" --case=random --fabric=pod || failed=1
+"$bin" --case=nextpod --fabric=pod || failed=1
+
+# The same small messages with and without priority; with it, none may wait behind a queue.
+"$bin" --case=control || failed=1
+"$bin" --case=control --prioritised=1 || failed=1
 
 for limits in "--credits=0 --maxInFlight=0" "--credits=2 --maxInFlight=8" \
               "--credits=1 --maxInFlight=1" "--credits=0 --maxInFlight=3"; do
     for seed in 1 2 3 4; do
-        # shellcheck disable=SC2086
-        "$bin" --case=stress --seed=$seed $limits || failed=1
+        # shellcheck disable=SC2086 # $limits is several options
+        for fabric in mini uneven; do
+            "$bin" --case=stress --seed=$seed $limits --fabric=$fabric || failed=1
+        done
     done
 done
 

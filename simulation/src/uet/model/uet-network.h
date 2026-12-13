@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 /**
  * Ultra Ethernet Transport (UET) fabric, simulated by the UEC's own uet-htsim
@@ -44,24 +45,26 @@ class HostClock
 };
 
 /**
- * A two-tier leaf-spine fabric: the shape htsim's topology loader can express. Host h sits on
- * leaf h / hostsPerLeaf; every leaf has cablesPerSpine links to every spine.
+ * The network between the NICs: hosts, switches and the cables between them, in any shape. Nodes are
+ * numbered hosts first, then switches. Packets take every shortest path.
  */
-struct LeafSpineSpec
+struct FabricSpec
 {
-    uint32_t hosts = 0;
-    uint32_t hostsPerLeaf = 0;
-    uint32_t uplinksPerLeaf = 0;
-    uint32_t cablesPerSpine = 1;
-    uint32_t hostLinkGbps = 0;
-    uint32_t uplinkGbps = 0;
-    uint32_t hostLinkDelayNs = 0;
-    uint32_t uplinkDelayNs = 0;
+    /** One cable: the same speed and delay both ways. Parallel cables are listed one by one. */
+    struct Link
+    {
+        uint32_t a;
+        uint32_t b;
+        uint64_t bps;
+        uint64_t delayPs;
+    };
 
-    /** Why htsim cannot build this fabric, or "" if it can. */
+    uint32_t hosts = 0; //!< NICs, each with one port
+    uint32_t switches = 0;
+    std::vector<Link> links;
+
+    /** Why this cannot be simulated, or "" if it can. */
     std::string Check() const;
-    /** This fabric in htsim's topology file format. */
-    std::string ToHtsim() const;
 };
 
 /** Totals over every connection, from htsim's own per-connection counters. */
@@ -123,7 +126,7 @@ class UetNetwork
   public:
     struct Config
     {
-        LeafSpineSpec topology;
+        FabricSpec fabric;
         uint32_t seed = 13;         //!< htsim_uec's default
         uint32_t packetBytes = 4150; //!< htsim_uec's default, 64-byte header included
         uint32_t paths = 64;        //!< htsim_uec's default
@@ -131,16 +134,33 @@ class UetNetwork
         std::string logPath;
     };
 
-    /** Throws std::invalid_argument if the topology cannot be built. clock must outlive this. */
+    /** Throws std::invalid_argument if fabric.Check() fails. clock must outlive this. */
     UetNetwork(const Config& config, HostClock& clock);
     ~UetNetwork();
     UetNetwork(const UetNetwork&) = delete;
     UetNetwork& operator=(const UetNetwork&) = delete;
 
-    /** Open a connection between two different hosts. It lives as long as the network. */
-    Connection* Connect(uint32_t srcHost, uint32_t dstHost, Connection::BytesCallback onBytes);
+    /**
+     * Open a connection between two different hosts. It lives as long as the network. Throws
+     * std::invalid_argument if no path joins them.
+     *
+     * \param prioritised switches forward its messages ahead of all others' data, in the class ACKs
+     *        use, and never trim them. For small control messages. The host's NIC still gives it its
+     *        turn like any other connection: that is decided inside the transport.
+     */
+    Connection* Connect(uint32_t srcHost,
+                        uint32_t dstHost,
+                        Connection::BytesCallback onBytes,
+                        bool prioritised = false);
 
     TransportStats GetStats() const;
+    /** The round-trip time congestion control is set up with: that of the longest path, unloaded. */
+    uint64_t GetBaseRttPs() const;
+    /**
+     * How many switches choose between equally short links that differ in speed or delay. UET's
+     * congestion control assumes there are none (UE spec 1.1, 3.6.16).
+     */
+    uint32_t CountUnequalChoices() const;
     /** htsim events run so far. */
     uint64_t GetEventCount() const;
 
