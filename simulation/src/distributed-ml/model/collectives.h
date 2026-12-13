@@ -11,6 +11,7 @@
 #include "msccl.h"
 #include "utils.h"
 #include "msccl-header.h"
+#include "fabric-connection.h"
 
 #include <map>
 #include <vector>
@@ -161,16 +162,16 @@ namespace ns3 {
 		std::vector<uint32_t> sliceEnds;   // exclusive byte end of each non-empty slice, ascending
 		std::vector<uint32_t> recvLanded;  // per receive lane: bytes of its slice landed so far
 		std::vector<uint32_t> sendFwd;     // per send lane: transfer byte offset forwarded up to
-		std::vector<Ptr<RdmaQueuePair>>* qps = nullptr; // the send connection's lanes
+		std::vector<Ptr<FabricConnection>>* lanes = nullptr; // the send connection's lanes
 		// Where the forwarded bytes are read from: nullptr = the op's dst (rcs); rrcs's dst, which
 		// holds src (+) arrival; or rrs's private buffer (src (+) arrival, stored nowhere else).
 		uint8_t* fwdBase = nullptr;
 	};
 
-	// One RDMA message waiting out the SendOverhead before it reaches its qp. Bundled because
+	// One message waiting out the SendOverhead before it reaches its connection. Bundled because
 	// ns-3's MakeEvent takes at most six arguments after the object.
 	struct DeferredLanePush{
-		Ptr<RdmaQueuePair> qp;
+		Ptr<FabricConnection> conn;
 		uint32_t bytes;
 		uint8_t* srcDataPtr;
 		uint32_t mscclFlowId;
@@ -344,31 +345,32 @@ namespace ns3 {
 			void ClaimOrRegisterPendingRecv(int16_t bid, int16_t sid, int16_t recvPeer, uint32_t nElems, uint16_t dstbuf, int16_t dstoff, int8_t op, uint32_t gridByteOff, uint16_t part, uint8_t* accum = nullptr);
 			// The send connection's lanes for threadblock `bid` sending to `sendpeer` (a unicast
 			// peer, or MSCCL_PEER_MULTICAST for the threadblock's tree). Fatal if none was set up.
-			std::vector<Ptr<RdmaQueuePair>>& ResolveSendQps(int16_t bid, int16_t sendpeer);
-			// Queues one message of `bytes` on lane qp `qp` and wakes the NIC. Completion is
-			// reported to OnRdmaSendComplete(bid, sid, iter, sendpeer, nElems); the caller accounts
-			// for it on m_sendLanesLeft.
-			// deferWake schedules the NIC wake-up for the same instant instead of doing it inline
-			// (see the definition).
-			// With a SendOverhead, the message reaches the qp that long after this call (see
-			// PushLaneMessageNow): every RDMA message, plain send or rcs forward, passes here once.
+			std::vector<Ptr<FabricConnection>>& ResolveSendLanes(int16_t bid, int16_t sendpeer);
+			// Sends one message of `bytes` on lane `conn`. Completion is reported to
+			// OnRdmaSendComplete(bid, sid, iter, sendpeer, nElems); the caller accounts for it on
+			// m_sendLanesLeft.
+			// deferWake: see FabricConnection::Send.
+			// With a SendOverhead, the message reaches the connection that long after this call
+			// (see PushLaneMessageNow): every RDMA message, plain send or rcs forward, passes here
+			// once.
 			// creditCost is how many of the connection's SendCredits the message takes: 1 for the
 			// first message of an op on its lane, 0 for an rcs op's later slices (see SendCredits).
-			void PushLaneMessage(Ptr<RdmaQueuePair> qp, uint32_t bytes, uint8_t* srcDataPtr, uint32_t mscclFlowId, DataRate paceRate, int16_t bid, int16_t sid, uint32_t iter, int16_t sendpeer, uint32_t nElems, uint32_t creditCost, bool deferWake = false);
-			void PushLaneMessageNow(Ptr<RdmaQueuePair> qp, uint32_t bytes, uint8_t* srcDataPtr, uint32_t mscclFlowId, DataRate paceRate, int16_t bid, int16_t sid, uint32_t iter, int16_t sendpeer, uint32_t nElems, uint32_t creditCost, bool deferWake);
+			void PushLaneMessage(Ptr<FabricConnection> conn, uint32_t bytes, uint8_t* srcDataPtr, uint32_t mscclFlowId, DataRate paceRate, int16_t bid, int16_t sid, uint32_t iter, int16_t sendpeer, uint32_t nElems, uint32_t creditCost, bool deferWake = false);
+			void PushLaneMessageNow(Ptr<FabricConnection> conn, uint32_t bytes, uint8_t* srcDataPtr, uint32_t mscclFlowId, DataRate paceRate, int16_t bid, int16_t sid, uint32_t iter, int16_t sendpeer, uint32_t nElems, uint32_t creditCost, bool deferWake);
 			// SendCredits, receiving side: this channel has consumed one op's slice on `lane` from
-			// `peer`. Over RDMA it posts a credit on its credit qp back to `peer` CreditPostDelay
+			// `peer`. Over RDMA it posts a credit on its connection back to `peer` CreditPostDelay
 			// later (PostCredit); over a direct link, `peer`'s channel gets the credit
 			// P2pCreditDelay later (GrantSocketCredit). A no-op with credits off, for a byte count
 			// of 0 (nothing was sent for it), and for a UD multicast tree (no credit qp).
 			void ConsumedFromPeer(int16_t peer, uint8_t lane, uint32_t bytes);
-			// SendCredits, receiving side: one credit, a MSCCL_CREDIT_BYTES message, on `creditQp`.
-			void PostCredit(Ptr<RdmaQueuePair> creditQp);
+			// SendCredits, receiving side: one credit, a MSCCL_CREDIT_BYTES message, on `conn`.
+			void PostCredit(Ptr<FabricConnection> conn);
 			// SendCredits, sending side, at connection setup: gives `peer` its credit qp back to
 			// this channel for lane `lane`, and hangs this end's rx qp for it on OnCreditBytes.
-			// `dataQp` is the qp the credits gate: the unicast lane's, or, with memberIdx >= 0, the
-			// multicast tree `group`'s, whose receiver `peer` is at index memberIdx.
-			void SetupCreditReturn(int16_t peer, uint8_t lane, Ptr<RdmaQueuePair> dataQp, int memberIdx, const std::vector<int16_t>& group);
+			// `dataConn` is the connection the credits gate: the unicast lane's, or, with
+			// memberIdx >= 0, the multicast tree `group`'s, whose receiver `peer` is at index
+			// memberIdx.
+			void SetupCreditReturn(int16_t peer, uint8_t lane, Ptr<FabricConnection> dataConn, int memberIdx, const std::vector<int16_t>& group);
 			// SendCredits, sending side: `bytes` of credit messages arrived from `peer` on lane
 			// `lane`'s credit qp. Runs inside RdmaHw's receive callback.
 			void OnCreditBytes(int16_t peer, uint8_t lane, uint32_t bytes);
@@ -376,7 +378,6 @@ namespace ns3 {
 			// the sends parked on it (m_sockParked).
 			void GrantSocketCredit(int16_t peer);
 			void PushDeferredLaneMessage(DeferredLanePush m); // PushLaneMessageNow, after the overhead
-			void WakeQp(Ptr<RdmaQueuePair> qp); // RdmaHw::TriggerTransmit, as a schedulable member
 			// rcs: `lane`'s slice of sub-transfer (bid, sid, part) now has `landedBytes` in place.
 			// Forwards every slice that has fully landed, and when the last one is forwarded drops
 			// the sub-transfer's sentinel on the send countdown. Called wherever received bytes land,
@@ -405,17 +406,17 @@ namespace ns3 {
 			// persistent per-peer RDMA connection, established once in SetupRdmaSendPeer. One qp
 			// per lane, in lane order: index i is pinned to the i'th NIC that reaches the peer,
 			// mirroring how a merged multi-port device stripes its qps over its ports.
-			std::map<int16_t, std::vector<Ptr<RdmaQueuePair>>> m_rdmaQpByPeer;
+			std::map<int16_t, std::vector<Ptr<FabricConnection>>> m_connByPeer;
 			// Switch-multicast connections, keyed by receiver set (ascending, as in
 			// mscclThreadBlock::sendPeers). Always one lane: a tree leaves by one NIC.
-			std::map<std::vector<int16_t>, std::vector<Ptr<RdmaQueuePair>>> m_rdmaQpByGroup;
+			std::map<std::vector<int16_t>, std::vector<Ptr<FabricConnection>>> m_connByGroup;
 			// SendCredits, RDMA. Sending side: what a credit arriving from (receiver, lane) gates,
 			// one entry per receiver FIFO this channel feeds (a receiver keeps one FIFO per sender
-			// lane, whichever connection fills it: see SetupCreditReturn). qp is null for a UD
+			// lane, whichever connection fills it: see SetupCreditReturn). conn is null for a UD
 			// tree's receiver, whose credits are not returned; the entry is there so that another
 			// connection into the same FIFO is caught.
 			struct CreditSink {
-				Ptr<RdmaQueuePair> qp;      // the data qp the credits gate
+				Ptr<FabricConnection> conn; // the data connection the credits gate
 				int memberIdx = -1;         // receiver index in `group`, or -1 for a unicast lane
 				std::vector<int16_t> group; // the multicast tree, when memberIdx >= 0
 				uint32_t bytesIn = 0;       // credit bytes received, short of a whole credit
@@ -424,9 +425,9 @@ namespace ns3 {
 			// Per RC multicast tree, credits each receiver has returned so far (beyond the initial
 			// SendCredits). The tree's qp is granted the minimum, as its acks are aggregated.
 			std::map<std::vector<int16_t>, std::vector<uint64_t>> m_groupCreditsReturned;
-			// Receiving side: the qp this channel returns credits on, per (sender, lane). Created
-			// by the sender's SetupCreditReturn on this node's RdmaHw; closed in Close().
-			std::map<std::pair<int16_t, uint8_t>, Ptr<RdmaQueuePair>> m_creditQpToSender;
+			// Receiving side: the connection this channel returns credits on, per (sender, lane).
+			// Created by the sender's SetupCreditReturn on this node's RdmaHw; closed in Close().
+			std::map<std::pair<int16_t, uint8_t>, Ptr<FabricConnection>> m_creditConnToSender;
 			// In-switch reductions this channel receives (<tb recv="c1,c2,...">). The switches sum
 			// the contributors' streams, so each summed packet arrives on one contributor's
 			// connection -- whichever completed it -- and stands for the same bytes of all of them.

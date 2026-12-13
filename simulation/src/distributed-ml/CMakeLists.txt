@@ -27,6 +27,7 @@ build_lib(
 								 model/gpu.cc
                  model/algo_topology.cc
 								 model/collectives.cc
+								 model/fabric-connection.cc
 								 model/msccl-header.cc
 #								 model/msccl-channel.cc
 								 helper/collectives-helper.cc
@@ -38,6 +39,7 @@ build_lib(
 								 model/gpu.h
                  model/algo_topology.h
 								 model/collectives.h
+								 model/fabric-connection.h
 								 model/utils.h
 								 model/msccl-header.h
 #								 model/msccl-channel.h
