@@ -638,6 +638,10 @@ def run_one(pair_bytes, name, flags, args, prog, no_build):
                nic_interval_ns=interval, qlen_rows=qlen_rows, wall_s=round(wall, 1))
     row.update(pace_stats(out))
     row.update(read_traces(label, args, nic=interval > 0))
+    if flags.get("transport"):
+        # The network is htsim's, so ns-3's switch traces are empty: the queue was not measured,
+        # not zero. (PFC stays 0: UET has none.)
+        row["max_qlen_bytes"] = ""
     return row
 
 
