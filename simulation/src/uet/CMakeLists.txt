@@ -28,6 +28,7 @@ set(htsim_files
     logfile.cpp
     loggers.cpp
     mtcp.cpp
+    ndppacket.cpp # fairpullqueue.cpp's packets; macOS links without it, Linux does not
     network.cpp
     pciemodel.cpp
     pipe.cpp
