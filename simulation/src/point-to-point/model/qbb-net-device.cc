@@ -203,6 +203,13 @@ namespace ns3 {
 				BooleanValue(false),
 				MakeBooleanAccessor(&QbbNetDevice::m_dynamicth),
 				MakeBooleanChecker())
+			.AddAttribute("ExactTxTime",
+				"Carry the fraction of a nanosecond that rounding takes off a packet's transmission time over to "
+				"the next packet. Off, every packet is rounded down on its own: at 400 Gbps a 4148-byte packet "
+				"takes 82 ns instead of 82.96 (1.2% fast), and at 1800 GB/s 2 ns instead of 2.3 (15% fast).",
+				BooleanValue(false),
+				MakeBooleanAccessor(&QbbNetDevice::m_exactTxTime),
+				MakeBooleanChecker())
 			.AddAttribute("PauseTime",
 				"Number of microseconds to pause upon congestion",
 				UintegerValue(5),
@@ -630,6 +637,16 @@ namespace ns3 {
         packet->PeekHeader(ch);
         m_rdmaSentCb(packet, ch);
     }
+	Time
+		QbbNetDevice::SerializationTime(uint32_t bytes)
+	{
+		if (!m_exactTxTime) return m_bps.CalculateBytesTxTime(bytes);
+		const uint64_t bps = m_bps.GetBitRate();
+		const uint64_t scaled = static_cast<uint64_t>(bytes) * 8 * 1000000000 + m_txRemainder;
+		m_txRemainder = scaled % bps;
+		return NanoSeconds(scaled / bps);
+	}
+
 	bool
 		QbbNetDevice::TransmitStart(Ptr<Packet> p)
 	{
@@ -647,7 +664,7 @@ namespace ns3 {
 		m_txMachineState = BUSY;
 		m_currentPkt = p;
 		m_phyTxBeginTrace(m_currentPkt);
-		Time txTime = m_bps.CalculateBytesTxTime(p->GetSize());
+		Time txTime = SerializationTime(p->GetSize());
         //添加当前qp所要发送的最后一个packet txtime后回调 根据mtu
         //根据qpindex
         // 添加一个回调
@@ -688,7 +705,7 @@ namespace ns3 {
 		m_txMachineState = BUSY;
 		m_currentPkt = p;
 		m_phyTxBeginTrace(m_currentPkt);
-		Time txTime = m_bps.CalculateBytesTxTime(p->GetSize());
+		Time txTime = SerializationTime(p->GetSize());
 		if(m_rdmaEQ!=nullptr&&m_rdmaEQ->m_qpGrp!=nullptr && m_node->GetNodeType() == 2){
 			// Only RDMA data packets (UDP, protocol 0x11) should drive RdmaHw::SendPacketComplete;
 			// ACK/NACK/PFC/CNP control packets must not, or no-ack-mode completion tracking breaks.

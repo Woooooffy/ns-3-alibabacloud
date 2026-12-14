@@ -167,6 +167,11 @@ protected:
   bool m_qbbEnabled;	//< PFC behaviour enabled
   bool m_qcnEnabled;
   bool m_dynamicth;
+  bool m_exactTxTime;	//< ExactTxTime attribute
+  uint64_t m_txRemainder = 0;	//< what SerializationTime has rounded off so far, in (1/rate) ns
+  /// How long `bytes` occupy the link, in whole ns. With ExactTxTime the part rounded off is added
+  /// to the next packet, so that a busy link carries its nominal rate.
+  Time SerializationTime(uint32_t bytes);
   uint32_t m_pausetime;	//< Time for each Pause
   bool m_paused[qCnt];	//< Whether a queue paused
   

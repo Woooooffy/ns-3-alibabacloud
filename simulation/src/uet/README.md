@@ -48,6 +48,14 @@ scratch/sweep_dual_plane_features.py rail_optimized_256gpu_dual_plane --l2ack 1 
     --configs=p2p,all,uet-p2p,uet,uet-deps --uet-seeds 3 --start 64KB --end 1MB
 ```
 
+**Comparing with RDMA.** By default the RDMA side has less switch buffer, a larger window and links that
+are up to 1.2% too fast. `sweep_dual_plane_features.py --match-uet` evens that out on
+`rail_optimized_256gpu_dual_plane` (`--switchBufferMB=38 --connWindowBytes=445284 --exactTiming=1`).
+What stays different is the transport: UET sprays, trims and has congestion control; RDMA hashes each
+connection onto one path per plane, is lossless (PFC) and has no congestion control. Without PFC
+(`ns3::QbbNetDevice::QbbEnabled=false`) it cannot run: it has no retransmission timer, so a lost last
+packet stops the connection.
+
 Programs built on `mini_harness.h` have the option, and so do `rail_optimized_256gpu_dual_plane` and
 `dual_plane_hetero`. To add it to another one, see `scratch/uet_options.h`.
 

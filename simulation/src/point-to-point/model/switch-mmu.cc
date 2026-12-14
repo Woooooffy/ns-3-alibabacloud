@@ -19,12 +19,19 @@ namespace ns3 {
 	TypeId SwitchMmu::GetTypeId(void){
 		static TypeId tid = TypeId("ns3::SwitchMmu")
 			.SetParent<Object>()
-			.AddConstructor<SwitchMmu>();
+			.AddConstructor<SwitchMmu>()
+			.AddAttribute("BufferBytes",
+				"The switch's packet buffer, shared by all ports. What is left after every port's PFC headroom "
+				"and reserve is the pool the PFC thresholds divide, so on a switch of many ports this decides "
+				"how early senders are paused: a 96-port 400 Gbps leaf needs 10 MB for headroom alone.",
+				UintegerValue(12 * 1024 * 1024),
+				MakeUintegerAccessor(&SwitchMmu::buffer_size),
+				MakeUintegerChecker<uint32_t>());
 		return tid;
 	}
 
 	SwitchMmu::SwitchMmu(void){
-		buffer_size = 12 * 1024 * 1024;
+		buffer_size = 12 * 1024 * 1024; // BufferBytes
 		reserve = 4 * 1024;
 		resume_offset = 3 * 1024;
 

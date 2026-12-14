@@ -45,6 +45,7 @@ public:
 	// When true, per-message rate pacing (the MSCCL/XML "rate") accumulates credit like a
 	// token-bucket shaper so a qp actually reaches its target rate, instead of merely being
 	// upper-bounded. See RdmaHw::UpdateNextAvail and the rate-targeting design notes.
+	bool m_exactPacing; // ExactPacing attribute
 	bool m_rateTargeting;
 	// Max banked catch-up "burst" for the accumulating pacer, in bytes (the ConnectX
 	// max_burst_sz / packet_pacing_burst_bound analog). Converted to a time budget at the

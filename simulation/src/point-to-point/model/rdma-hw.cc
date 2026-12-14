@@ -1,3 +1,4 @@
+#include <cmath>
 #include <ns3/simulator.h>
 #include <algorithm>
 #include <iomanip>
@@ -169,6 +170,12 @@ TypeId RdmaHw::GetTypeId (void)
 				"preserves legacy reset-to-now pacing.",
 				BooleanValue(false),
 				MakeBooleanAccessor(&RdmaHw::m_rateTargeting),
+				MakeBooleanChecker())
+		.AddAttribute("ExactPacing",
+				"Carry the fraction of a nanosecond that rounding takes off a pacing gap over to the qp's next "
+				"gap. Off, every gap is rounded down and a paced qp runs up to 0.1% above its rate.",
+				BooleanValue(false),
+				MakeBooleanAccessor(&RdmaHw::m_exactPacing),
 				MakeBooleanChecker())
 		.AddAttribute("MaxMsgsInFlight",
 				"How many messages a queue pair may have in flight at once, counting from the "
@@ -1140,7 +1147,15 @@ void RdmaHw::UpdateNextAvail(Ptr<RdmaQueuePair> qp, Time interframeGap, uint32_t
 		m_paceStats.noCapBytes += pkt_size;
 	}
 
-	Time sendingTime = interframeGap + paceRate.CalculateBytesTxTime(pkt_size);
+	Time sendingTime = interframeGap;
+	if (m_exactPacing){
+		const double gapNs = pkt_size * 8e9 / paceRate.GetBitRate() + qp->m_paceFractionNs;
+		const double wholeNs = std::floor(gapNs);
+		qp->m_paceFractionNs = gapNs - wholeNs;
+		sendingTime += NanoSeconds(static_cast<uint64_t>(wholeNs));
+	} else {
+		sendingTime += paceRate.CalculateBytesTxTime(pkt_size);
+	}
 	if (m_rateTargeting){
 		// Token-bucket shaper: advance the qp's next-eligible time from its PRIOR deadline
 		// rather than from Now. This is what lets the pace rate be a *target* instead of a

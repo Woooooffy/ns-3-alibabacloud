@@ -144,6 +144,10 @@ CONFIGS = collections.OrderedDict([
     # the real round permutation and channel assignment, not a hand-rolled ring -- and exist
     # for every mini_* topology and every partial scenario. See README_nccl_alltoall.md.
     ("p2p",        dict(rate=0, netDeps=0, flowId=0, nicSel="merged", remoteDeps=0, sched="p2p")),
+    # NCCL as NCCL runs it: p2p with its batch order, which the XML writes as a netdep chain (a
+    # channel's next 8 peers start once its last 8 are on the wire). p2p drops the chain with every
+    # other netdep and so posts all 255 sends at once.
+    ("nccl",       dict(rate=0, netDeps=1, flowId=0, nicSel="merged", remoteDeps=0, sched="p2p")),
     # Another planner's schedule (OptCCL's step schedule, lowered by ncclize: see the experiments
     # repo, scripts/rail256), run both ways: as the baseline flags run any schedule
     # (<stem>_<coll>_optccl_no_rate.xml, no rates, gates or flow ids), and with every one of our
@@ -176,6 +180,12 @@ CONFIGS = collections.OrderedDict([
     ("uet-p2p",    dict(rate=0, netDeps=0, flowId=0, nicSel="rr", remoteDeps=0, sched="p2p", transport="uet")),
     ("uet",        dict(rate=0, netDeps=0, flowId=0, nicSel="rr", remoteDeps=0, transport="uet", optin=True)),
     ("uet-deps",   dict(rate=0, netDeps=1, flowId=0, nicSel="rr", remoteDeps=1, transport="uet", optin=True)),
+    # NCCL with its batch order, and OptCCL's schedule without and with its pacing dependences.
+    ("uet-nccl",        dict(rate=0, netDeps=1, flowId=0, nicSel="rr", remoteDeps=0, sched="p2p", transport="uet")),
+    ("uet-optccl",      dict(rate=0, netDeps=0, flowId=0, nicSel="rr", remoteDeps=0, sched="optccl", transport="uet")),
+    ("uet-optccl-deps", dict(rate=0, netDeps=1, flowId=0, nicSel="rr", remoteDeps=1, sched="optccl-feat", transport="uet")),
+    # Everything on except the scheduled paths: NICs merged, ECMP in the fabric.
+    ("noRoute",      dict(rate=1, netDeps=1, flowId=0, nicSel="merged", remoteDeps=1, optin=True)),
     # The remote pacing gates (remotedep/remotenotify) as their own knob, alone and subtracted
     # from the full set. Opt-in: only schedules that carry remote gates (2B and 2C today) can tell these
     # apart from baseline and all, so on everything else they would be duplicate runs. The
@@ -218,6 +228,32 @@ SETUP_REFERENCE = dict(coll="alltoall", ack_every_n_pkts=8,
                        proto_chunk_bytes=2 * 1024 * 1024, max_msgs_in_flight=8)
 
 
+# --match-uet: the RDMA settings that make it comparable with UET on the dual-plane rail256. UET
+# queues hold one bandwidth-delay product per port, 28.7 MB on a 96-port leaf; 38 MB leaves RDMA's
+# leaf the same after its PFC headroom. UET's window is 1.5 x that product per connection. And links
+# run at their nominal rate, as in htsim, instead of up to 1.2% above it.
+MATCH_UET = dict(switch_buffer_mb=38, conn_window_bytes=445284, exact_timing=1)
+SWITCH_BUFFER_MB = 12
+SEND_CREDITS = 2
+
+
+def transport_setup(args):
+    """What --match-uet, --switch-buffer-mb and --send-credits change, as name -> value. Only what
+    is off the programs' defaults, so that directories from before these options stay valid."""
+    st = collections.OrderedDict(MATCH_UET if args.match_uet else {})
+    if args.switch_buffer_mb is not None:
+        st["switch_buffer_mb"] = args.switch_buffer_mb
+    if st.get("switch_buffer_mb") == SWITCH_BUFFER_MB:
+        del st["switch_buffer_mb"]
+    if args.send_credits is not None and args.send_credits != SEND_CREDITS:
+        st["send_credits"] = args.send_credits
+    return st
+
+
+TRANSPORT_FLAGS = dict(switch_buffer_mb="switchBufferMB", conn_window_bytes="connWindowBytes",
+                       exact_timing="exactTiming", send_credits="sendCredits")
+
+
 def setup(args):
     """The run's simulation setup outside the config columns, as name -> value.
 
@@ -230,6 +266,7 @@ def setup(args):
         ("ack_every_n_pkts", args.ack_every_n_pkts if args.l2ack else None),
         ("proto_chunk_bytes", PROTO_CHUNK_BYTES),
         ("max_msgs_in_flight", MAX_MSGS_IN_FLIGHT),
+        *transport_setup(args).items(),
     ])
 
 
@@ -246,6 +283,12 @@ def setup_suffix(args):
         parts.append(f"chunk{fmt_size(st['proto_chunk_bytes'])}")
     if st["max_msgs_in_flight"] != ref["max_msgs_in_flight"]:
         parts.append(f"inflight{st['max_msgs_in_flight']}")
+    if args.match_uet:
+        parts.append("match")
+    if st.get("switch_buffer_mb") != (MATCH_UET["switch_buffer_mb"] if args.match_uet else None):
+        parts.append(f"buf{st.get('switch_buffer_mb', SWITCH_BUFFER_MB)}MB")
+    if "send_credits" in st:
+        parts.append(f"credits{st['send_credits']}")
     return "".join("_" + p for p in parts)
 
 FIELDS = ["pair_bytes", "config", "input_bytes", "sim_time_ns", "algbw_gbps",
@@ -570,6 +613,7 @@ def run_one(pair_bytes, name, flags, args, prog, no_build):
             f"--protoChunkBytes={PROTO_CHUNK_BYTES}",
             f"--syncBlocks={flags.get('syncBlocks', 0)}",
             f"--maxMsgsInFlight={MAX_MSGS_IN_FLIGHT}",
+            *(f"--{TRANSPORT_FLAGS[k]}={v}" for k, v in transport_setup(args).items()),
             f"--nicBwInterval={interval}", f"--qlenRows={qlen_rows}",
             f"--l2Ack={args.l2ack}", f"--ackEveryNPkts={args.ack_every_n_pkts}",
             # Off for the sweep even on scratches whose own default is on (the mini_* set):
@@ -877,6 +921,16 @@ def main():
                          "packets closing a message or filling the window are acknowledged "
                          "regardless. With acks on, a value other than "
                          f"{SETUP_REFERENCE['ack_every_n_pkts']} adds _ackN<N> to the output name")
+    ap.add_argument("--match-uet", action="store_true",
+                    help="give RDMA what UET has where the two are to be compared: "
+                         + ", ".join(f"--{TRANSPORT_FLAGS[k]}={v}" for k, v in MATCH_UET.items())
+                         + ". Adds _match to the output name")
+    ap.add_argument("--switch-buffer-mb", type=int, metavar="N",
+                    help=f"RDMA: a switch's packet buffer (default {SWITCH_BUFFER_MB}, or "
+                         f"--match-uet's {MATCH_UET['switch_buffer_mb']}). Adds _buf<N>MB")
+    ap.add_argument("--send-credits", type=int, metavar="N",
+                    help=f"ops a connection lane may have outstanding (default {SEND_CREDITS}, as "
+                         "MSCCL's FIFO; 0 = no limit). Adds _credits<N>")
     ap.add_argument("--configs", default=",".join(DEFAULT_CONFIGS),
                     help="comma-separated subset of: " + ",".join(CONFIGS)
                          + f" (default: {','.join(DEFAULT_CONFIGS)}; the rest are opt-in "
@@ -989,6 +1043,10 @@ def main():
         elif "l2Ack" not in prog.flags:
             raise SystemExit(f"{prog.name} has no --l2Ack; its ack interval is fixed at "
                              f"{prog.ack_default} in the source.")
+        lacks = [f"--{TRANSPORT_FLAGS[k]}" for k in transport_setup(pa) if TRANSPORT_FLAGS[k] not in prog.flags]
+        if lacks:
+            raise SystemExit(f"{prog.name} declares no {', '.join(lacks)}, so its runs would not have the "
+                             "setup their directory is named for.")
         if not prog.wide_input and pa.end * prog.pair_ranks > (1 << 32):
             raise SystemExit(f"{prog.name} declares --inputBytes as uint32_t, which wraps at 4 GB; "
                              f"{fmt_size(pa.end)}/pair is {fmt_size(pa.end * prog.pair_ranks)}/rank. "

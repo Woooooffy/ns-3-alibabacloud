@@ -632,6 +632,10 @@ namespace ns3 {
 				m_app->GetMyIp(), m_app->GetPeerIp(peer), sport, MSCCL_RDMA_DPORT,
 				m_app->GetPeerWin(peer), m_app->GetPeerBaseRtt(peer), MSCCL_FLOW_ID_NONE, Callback<void>(), Callback<void>(),
 				nullptr, /* autoClose */ false, pinnedNic);
+			if (m_app->GetConnWindowBytes() > 0
+				&& LeavesHost(m_app, peer, m_app->GetRdmaDriver()->m_rdma->GetNicIdxOfQp(qp))){
+				qp->SetWin(std::max(1u, m_app->GetConnWindowBytes() / nLanes));
+			}
 			qp->m_emitFlowIdHdr = emitFlowIdHdr || NeedsFlowIdHeader(m_app, peer, qp);
 			// Set from the sending side, alongside m_perPktFn and for the same reason: the
 			// receiver cannot tell from the wire whether these packets carry a MscclFlowIdHeader
@@ -1411,6 +1415,16 @@ namespace ns3 {
 					BooleanValue(true),
 					MakeBooleanAccessor(&CollectivesApplication::m_creditHighPrio),
 					MakeBooleanChecker())
+				.AddAttribute(
+					"ConnWindowBytes",
+					"RDMA: the unacknowledged bytes a connection that leaves its server may have in all, shared "
+					"equally by its lanes. 0: every lane has its path's bandwidth-delay product and an ack's lag "
+					"(RdmaFabricHelper), so a connection striped over two planes has twice as much. UET's window "
+					"is per connection, at most 1.5 times the bandwidth-delay product of one port. NVLink and "
+					"multicast connections keep their own windows.",
+					UintegerValue(0),
+					MakeUintegerAccessor(&CollectivesApplication::m_connWindowBytes),
+					MakeUintegerChecker<uint32_t>())
 				.AddAttribute(
 					"P2pCreditDelay",
 					"With SendCredits, direct links: how long after the receiver's recv of an op "

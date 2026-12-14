@@ -70,6 +70,7 @@ public:
 	DataRate m_max_rate; // max rate
 	bool m_var_win; // variable window size
 	Time m_nextAvail;	//< Soonest time of next send
+	double m_paceFractionNs = 0;	//< With RdmaHw::ExactPacing: what rounding has taken off the gaps so far
 	// When true, PushMessage resets m_nextAvail to Now on an idle->backlogged transition so the
 	// accumulating rate-targeting pacer (RdmaHw::UpdateNextAvail) does not carry stale credit
 	// across an idle gap. Set from RdmaHw::m_rateTargeting at qp creation; false = legacy pacing.

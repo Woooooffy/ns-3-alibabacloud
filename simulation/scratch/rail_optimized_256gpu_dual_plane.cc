@@ -310,6 +310,13 @@ int main(int argc, char *argv[]) {
     // in ack bytes -- against 1.16% when every packet is acknowledged.
     uint32_t ackEveryNPkts = 8;
 
+    // What has to be alike for RDMA and UET runs to be compared. The defaults are this program's
+    // values before 2026-12-14; scratch/sweep_dual_plane_features.py --match-uet sets all three.
+    uint32_t switchBufferMB = 12;
+    uint32_t connWindowBytes = 0;
+    bool exactTiming = false;
+    uint32_t sendCredits = 2; // CollectivesApplication::SendCredits; 0 = none
+
     UetOptions uet; // --transport=uet
 
     CommandLine cmd;
@@ -334,6 +341,10 @@ int main(int argc, char *argv[]) {
     cmd.AddValue("maxMsgsInFlight", "Messages a qp may have in flight at once", maxMsgsInFlight);
     cmd.AddValue("l2Ack", "Ack mode: 0 = no-ack (sender self-acknowledges at send completion), nonzero = acks on", l2AckInterval);
     cmd.AddValue("ackEveryNPkts", "Mid-message ack coalescing in packets; message-closing packets are acked regardless (0 = only those)", ackEveryNPkts);
+    cmd.AddValue("switchBufferMB", "RDMA: packet buffer of a switch, PFC headroom included (10 MB of it on a leaf). 38 leaves a leaf what UET's queues add up to, 29 MB", switchBufferMB);
+    cmd.AddValue("connWindowBytes", "RDMA: unacknowledged bytes per connection between servers, over both planes together (0 = the path's bandwidth-delay product on each). UET's window here is at most 445284", connWindowBytes);
+    cmd.AddValue("exactTiming", "Carry sub-nanosecond remainders of transmission times and pacing gaps over to the next packet, so that links and paced flows run at their nominal rate", exactTiming);
+    cmd.AddValue("sendCredits", "Ops a connection lane may have outstanding until its receiver consumes them (MSCCL's FIFO: 2); 0 = no such limit", sendCredits);
     uet.AddTo(cmd);
     cmd.Parse(argc, argv);
 
@@ -353,6 +364,13 @@ int main(int argc, char *argv[]) {
     // has an effect once QcnEnabled lets a stalled NIC's queue resume; ECN marking is
     // separately gated per-switch by the EcnEnabled attribute set below.
     Config::SetDefault("ns3::QbbNetDevice::QcnEnabled", BooleanValue(true));
+    if (switchBufferMB < 11 || switchBufferMB > 4095) // a leaf's headroom and reserve take 10.5 MB
+        NS_FATAL_ERROR("--switchBufferMB=" << switchBufferMB << ": expected 11 to 4095.");
+    Config::SetDefault("ns3::SwitchMmu::BufferBytes", UintegerValue(switchBufferMB << 20));
+    Config::SetDefault("ns3::QbbNetDevice::ExactTxTime", BooleanValue(exactTiming));
+    Config::SetDefault("ns3::RdmaHw::ExactPacing", BooleanValue(exactTiming));
+    Config::SetDefault("ns3::CollectivesApplication::ConnWindowBytes", UintegerValue(connWindowBytes));
+    Config::SetDefault("ns3::CollectivesApplication::SendCredits", UintegerValue(sendCredits));
 
     for (uint32_t i = 0; i < 256; ++i) { gpunodes.Add(CreateObject<GPU>()); }
     for (uint32_t i = 0; i < 12; ++i) { regswtches.Add(CreateObject<SwitchNode>()); }
@@ -1705,6 +1723,8 @@ int main(int argc, char *argv[]) {
         for (const auto& kv : g_portStats) crossed += kv.second.dataBytes + kv.second.ctrlBytes;
         UetOptions::PrintReport(uetTransport, crossed);
     } else {
+        // Without this a sweep cannot tell whether the schedule's rates acted (its paced_pct column).
+        RdmaHw::PrintPaceStats(std::cout);
         std::cout << "Switch port utilization: " << portPath << std::endl;
         std::cout << "Fabric end (last switch data dequeue): " << fabricEnd << " ns" << std::endl;
         if (!s2sBytes.empty()) {
