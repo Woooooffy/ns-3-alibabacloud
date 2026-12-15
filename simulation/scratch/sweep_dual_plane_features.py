@@ -427,6 +427,17 @@ class Program:
         """
         return self.participants or self.ranks
 
+    def input_bytes(self, pair_bytes, coll):
+        """--inputBytes for a size per GPU pair: what one rank's input is for that collective.
+
+        AllToAll and ReduceScatter: a rank's input holds one part per participant, so it is
+        pair_ranks x the pair size. AllGather: the input IS the part every other rank receives,
+        so it is the pair size itself (scripts/sim/README.md in the experiments repo: C for
+        AllGather, N x C for AllToAll). Until 2026-12-15 AllGather was given pair_ranks x too,
+        i.e. 256x the traffic its size label said.
+        """
+        return pair_bytes * (1 if coll == "allgather" else self.pair_ranks)
+
     def sched_xml(self, sched, coll):
         """Filename mini_harness.h will derive for a schedule variant of this run.
 
@@ -455,7 +466,7 @@ class Program:
         overwritten in place by a sweep under a different setup.
         """
         return (self.name + (f"_{self.scenario}" if self.scenario else "")
-                + setup_suffix(args))
+                + setup_suffix(args) + (f"_{args.sched}" if getattr(args, "sched", None) else ""))
 
     @staticmethod
     def _read_with_local_headers(path):
@@ -581,17 +592,20 @@ def nic_interval_ns(input_bytes, prog, host_tx_gbps, target_samples=500):
 # ---- running -----------------------------------------------------------------------------
 
 def run_one(pair_bytes, name, flags, args, prog, no_build):
-    input_bytes = pair_bytes * prog.pair_ranks
+    input_bytes = prog.input_bytes(pair_bytes, args.coll)
+    # What a rank moves, for the two traffic-scaled knobs below: the same for every collective
+    # at one pair size (AllGather's input reaches every peer, the others' inputs are split).
+    traffic_bytes = pair_bytes * prog.pair_ranks
     label = f"sweep_{prog.slug(args)}_{name}_{fmt_size(pair_bytes)}" + ("_verify" if args.verify else "")
     # The NIC bandwidth trace is a periodic event per NIC for the whole run -- a few hundred
     # samples x every GPU NIC, all of it scheduler work the collective does not need. 0 turns
     # the sampling off in the scratch, which is what --no-nic-bw is for when only the latency
     # and PFC columns are wanted.
-    interval = 0 if args.no_nic_bw else nic_interval_ns(input_bytes, prog, args.host_tx_gbps)
+    interval = 0 if args.no_nic_bw else nic_interval_ns(traffic_bytes, prog, args.host_tx_gbps)
     # The per-packet queue trace is one row per enqueue and per dequeue at every hop, so it
     # scales with the traffic and passes a gigabyte well before the top of this range. The
     # scratch tracks the per-port high-water marks either way, which is all the table needs.
-    qlen_rows = 1 if input_bytes <= args.qlen_rows_max_bytes else 0
+    qlen_rows = 1 if traffic_bytes <= args.qlen_rows_max_bytes else 0
     if "qlenRows" not in prog.flags:
         qlen_rows = 1          # no knob to turn them off; the rows are written regardless
 
@@ -932,6 +946,12 @@ def main():
     ap.add_argument("--send-credits", type=int, metavar="N",
                     help=f"ops a connection lane may have outstanding (default {SEND_CREDITS}, as "
                          "MSCCL's FIFO; 0 = no limit). Adds _credits<N>")
+    ap.add_argument("--sched", metavar="NAME",
+                    help="run the selected configs on another schedule of the same program: "
+                         "<stem>_<coll>_NAME[_no_rate].xml (and _NAME.json where a config needs "
+                         "the switch table), e.g. a staged baseline or a variant of ours. Only for "
+                         "configs without a schedule of their own. Adds _NAME to the labels and "
+                         "the default output directory")
     ap.add_argument("--configs", default=",".join(DEFAULT_CONFIGS),
                     help="comma-separated subset of: " + ",".join(CONFIGS)
                          + f" (default: {','.join(DEFAULT_CONFIGS)}; the rest are opt-in "
@@ -985,6 +1005,11 @@ def main():
     for n in names:
         if n not in CONFIGS:
             raise SystemExit(f"unknown config {n!r}; pick from {','.join(CONFIGS)}")
+        if args.sched:
+            if CONFIGS[n].get("sched"):
+                raise SystemExit(f"--sched {args.sched}: config {n!r} already runs its own schedule "
+                                 f"({CONFIGS[n]['sched']})")
+            CONFIGS[n] = dict(CONFIGS[n], sched=args.sched)
     # Each seed is a config of its own from here on, next to its first run in every table.
     configs = collections.OrderedDict()
     for n, flags in CONFIGS.items():
@@ -1048,9 +1073,9 @@ def main():
         if lacks:
             raise SystemExit(f"{prog.name} declares no {', '.join(lacks)}, so its runs would not have the "
                              "setup their directory is named for.")
-        if not prog.wide_input and pa.end * prog.pair_ranks > (1 << 32):
+        if not prog.wide_input and prog.input_bytes(pa.end, pa.coll) > (1 << 32):
             raise SystemExit(f"{prog.name} declares --inputBytes as uint32_t, which wraps at 4 GB; "
-                             f"{fmt_size(pa.end)}/pair is {fmt_size(pa.end * prog.pair_ranks)}/rank. "
+                             f"{fmt_size(pa.end)}/pair is {fmt_size(prog.input_bytes(pa.end, pa.coll))}/rank. "
                              f"Widen it to uint64_t first.")
         if base_outdir is None:
             # A scenario's results go in a directory named after the TAG, since the tag is what
@@ -1136,15 +1161,16 @@ def sweep_one(prog, args):
         print(f"output: {args.outdir}")
         print(f"{len(sweep)} sizes x {len(selected)} configs, "
               f"{fmt_size(args.start)}..{fmt_size(args.end)} per pair "
-              f"({fmt_size(args.start * prog.pair_ranks)}..{fmt_size(args.end * prog.pair_ranks)} "
-              f"per rank, over {prog.pair_ranks} participants)\n")
+              f"({fmt_size(prog.input_bytes(args.start, args.coll))}.."
+              f"{fmt_size(prog.input_bytes(args.end, args.coll))} "
+              f"input per rank, over {prog.pair_ranks} participants)\n")
         # The first run to actually execute carries the build; the rest never rebuild. Each
         # program needs its own build, since each is a separate cmake target.
         built = args.skip_build
         print("build: " + ("assumed current (--skip-build), every run is --no-build"
                            if built else "on the first run only, then --no-build") + "\n")
         for s in sweep:
-            print(f"{fmt_size(s)}/pair -> --inputBytes={s * prog.pair_ranks}")
+            print(f"{fmt_size(s)}/pair -> --inputBytes={prog.input_bytes(s, args.coll)}")
             for name, flags in selected.items():
                 sched = flags.get("sched")
                 if flags.get("transport") and "transport" not in prog.flags:
