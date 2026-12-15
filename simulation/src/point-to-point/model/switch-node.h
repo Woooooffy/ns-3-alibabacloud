@@ -31,6 +31,10 @@ class SwitchNode : public Node{
 	// Flow ids whose rule means "copy to EVERY port in the list" (a switch-multicast branch
 	// point, from a format-2 switch JSON) rather than "pick one of these parallel ports".
 	std::unordered_set<uint32_t> m_replicateFlows;
+	// A multicast packet's copies share one ingress charge, as a shared-buffer switch holds one
+	// cell for all of them: packet uid (Packet::Copy keeps it) -> copies still queued. The last
+	// copy to leave releases the ingress bytes (SwitchNotifyDequeue).
+	std::unordered_map<uint64_t, uint32_t> m_mcastIngressRefs;
 	// In-switch reduction (a format-2 switch JSON's "reduce" block): this switch sums `expected`
 	// streams of the flow, one arriving on each of `inPorts`, packet by packet, and forwards the
 	// sum by the flow's ordinary rule. Packets of the streams are paired by sequence number: every
@@ -89,7 +93,10 @@ private:
 	// One part of an in-switch reduction: false while the slot still waits for parts (the packet
 	// is absorbed), true with `p` replaced by the summed packet when this part completes it.
 	bool AbsorbReducePart(Ptr<Packet>& p, CustomHeader &ch, const ReduceRule& rule);
-	void EnqueueOut(Ptr<Packet> p, CustomHeader &ch, int idx);
+	// ingressCharged: a multicast copy whose ingress bytes ReplicateToPorts already charged once
+	// for the whole packet; only its egress is admitted here. False if the copy was dropped.
+	bool EnqueueOut(Ptr<Packet> p, CustomHeader &ch, int idx, bool ingressCharged = false);
+	uint32_t QueueIndex(const CustomHeader &ch) const;
 	static uint32_t EcmpHash(const uint8_t* key, size_t len, uint32_t seed);
 	uint32_t FlowHash(const CustomHeader &ch) const; // 5-tuple hash shared by ECMP and flow forwarding
 	void CheckAndSendPfc(uint32_t inDev, uint32_t qIndex);

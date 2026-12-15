@@ -166,10 +166,11 @@ void SwitchNode::SendToDev(Ptr<Packet>p, CustomHeader &ch){
 			++m_flowRuleHits;
 			const std::vector<uint32_t>& ports = search->second;
 			if (m_replicateFlows.count(ch.udp.mscclFlowId)){
-				// A multicast branch point: one copy out of every listed port. Each copy is
-				// admitted, PFC-checked and queued on its own, so a full egress drops only its
-				// branch -- and the ingress buffer is charged once per copy (a slight over-count
-				// against a shared-buffer switch, which would hold one cell for all of them).
+				// A multicast branch point: one copy out of every listed port. The ingress buffer is
+				// charged once for the packet, as a shared-buffer switch holds one cell for all the
+				// copies; each copy is admitted at its own egress, so a full egress drops only its
+				// branch. (Charging ingress once per copy made a 31-way rail256 leaf copy book 31
+				// packets per arrival, and the in-flight bytes after a PAUSE overran the headroom.)
 				ReplicateToPorts(p, ch, ports);
 				return;
 			}
@@ -301,42 +302,75 @@ void SwitchNode::ReplicateToPorts(Ptr<Packet> p, CustomHeader &ch, const std::ve
 			(unsigned long) ch.udp.seq, dropPort);
 		fflush(stdout);
 	}
+	const uint32_t qIndex = QueueIndex(ch);
+	if (qIndex == 0){                       // control traffic: no admission, as in EnqueueOut
+		for (size_t i = 0; i < ports.size(); ++i){
+			const int port = static_cast<int>(ports[i]);
+			if (port == dropPort) continue;
+			EnqueueOut(i + 1 == ports.size() ? p : p->Copy(), ch, port);
+		}
+		return;
+	}
+	FlowIdTag t;
+	p->PeekPacketTag(t);
+	const uint32_t inDev = t.GetFlowId();
+	const uint32_t size = p->GetSize();
+	if (!m_mmu->CheckIngressAdmission(inDev, qIndex, size)) return;    // Drop every copy
+	m_mmu->UpdateIngressAdmission(inDev, qIndex, size);
+	// Count the copies before queueing any: SwitchSend can dequeue (and release) synchronously.
+	const uint64_t uid = p->GetUid();
+	uint32_t& refs = m_mcastIngressRefs[uid];
+	NS_ASSERT_MSG(refs == 0, "Switch " << m_id << ": multicast packet uid " << uid << " replicated twice");
+	refs = static_cast<uint32_t>(ports.size()) + 1;      // +1: held until every copy is queued
 	for (size_t i = 0; i < ports.size(); ++i){
 		const int port = static_cast<int>(ports[i]);
-		if (port == dropPort) continue;
-		EnqueueOut(i + 1 == ports.size() ? p : p->Copy(), ch, port);
+		if (port == dropPort || !EnqueueOut(i + 1 == ports.size() ? p : p->Copy(), ch, port, true))
+			--m_mcastIngressRefs[uid];                    // that copy never leaves: not waited for
 	}
+	if (--m_mcastIngressRefs[uid] == 0){
+		m_mcastIngressRefs.erase(uid);
+		m_mmu->RemoveFromIngressAdmission(inDev, qIndex, size);
+		CheckAndSendResume(inDev, qIndex);
+	} else {
+		CheckAndSendPfc(inDev, qIndex);
+	}
+}
+
+uint32_t SwitchNode::QueueIndex(const CustomHeader &ch) const{
+	if (ch.l3Prot == 0xFF || ch.l3Prot == 0xFE || (m_ackHighPrio && (ch.l3Prot == 0xFD || ch.l3Prot == 0xFC)))
+		return 0;  //QCN or PFC or NACK, go highest priority
+	return ch.l3Prot == 0x06 ? 1 : ch.udp.pg; // if TCP, put to queue 1
 }
 
 // Queue choice, MMU admission, PFC and transmit for one packet on one egress port. Shared by the
 // unicast path and every multicast copy, so both get identical queueing and PFC.
-void SwitchNode::EnqueueOut(Ptr<Packet> p, CustomHeader &ch, int idx){
+bool SwitchNode::EnqueueOut(Ptr<Packet> p, CustomHeader &ch, int idx, bool ingressCharged){
 	NS_ASSERT_MSG(m_devices[idx]->IsLinkUp(), "The routing table look up should return link that is up");
 
-	// determine the qIndex
-	uint32_t qIndex;
-	if (ch.l3Prot == 0xFF || ch.l3Prot == 0xFE || (m_ackHighPrio && (ch.l3Prot == 0xFD || ch.l3Prot == 0xFC))){  //QCN or PFC or NACK, go highest priority
-		qIndex = 0;
-	}else{
-		qIndex = (ch.l3Prot == 0x06 ? 1 : ch.udp.pg); // if TCP, put to queue 1
-	}
-	// std::cout << "qIndex is: " << qIndex << std::endl;
+	const uint32_t qIndex = QueueIndex(ch);
 
 	// admission control
 	FlowIdTag t;
 	p->PeekPacketTag(t);
 	uint32_t inDev = t.GetFlowId();
 	if (qIndex != 0){ //not highest priority
-		if (m_mmu->CheckIngressAdmission(inDev, qIndex, p->GetSize()) && m_mmu->CheckEgressAdmission(idx, qIndex, p->GetSize())){			// Admission control
-			m_mmu->UpdateIngressAdmission(inDev, qIndex, p->GetSize());
+		if (ingressCharged){              // a multicast copy: ingress was charged for the packet
+			if (!m_mmu->CheckEgressAdmission(idx, qIndex, p->GetSize()))
+				return false; // Drop this copy
 			m_mmu->UpdateEgressAdmission(idx, qIndex, p->GetSize());
 		}else{
-			return; // Drop
+			if (m_mmu->CheckIngressAdmission(inDev, qIndex, p->GetSize()) && m_mmu->CheckEgressAdmission(idx, qIndex, p->GetSize())){			// Admission control
+				m_mmu->UpdateIngressAdmission(inDev, qIndex, p->GetSize());
+				m_mmu->UpdateEgressAdmission(idx, qIndex, p->GetSize());
+			}else{
+				return false; // Drop
+			}
+			CheckAndSendPfc(inDev, qIndex);
 		}
-		CheckAndSendPfc(inDev, qIndex);
 	}
 	m_bytes[inDev][idx][qIndex] += p->GetSize();
 	m_devices[idx]->SwitchSend(qIndex, p, ch);
+	return true;
 }
 
 uint32_t SwitchNode::EcmpHash(const uint8_t* key, size_t len, uint32_t seed) {
@@ -445,7 +479,14 @@ void SwitchNode::SwitchNotifyDequeue(uint32_t ifIndex, uint32_t qIndex, Ptr<Pack
 	p->PeekPacketTag(t);
 	if (qIndex != 0){
 		uint32_t inDev = t.GetFlowId();
-		m_mmu->RemoveFromIngressAdmission(inDev, qIndex, p->GetSize());
+		// A multicast copy releases the packet's one ingress charge only as the last copy out.
+		auto mc = m_mcastIngressRefs.empty() ? m_mcastIngressRefs.end() : m_mcastIngressRefs.find(p->GetUid());
+		if (mc == m_mcastIngressRefs.end()){
+			m_mmu->RemoveFromIngressAdmission(inDev, qIndex, p->GetSize());
+		}else if (--mc->second == 0){
+			m_mcastIngressRefs.erase(mc);
+			m_mmu->RemoveFromIngressAdmission(inDev, qIndex, p->GetSize());
+		}
 		m_mmu->RemoveFromEgressAdmission(ifIndex, qIndex, p->GetSize());
 		m_bytes[inDev][ifIndex][qIndex] -= p->GetSize();
 		if (m_ecnEnabled){

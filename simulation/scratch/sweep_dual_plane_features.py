@@ -437,7 +437,8 @@ class Program:
         """
         if not self.stem:
             return "<no schedule stem found in the source>"
-        suffix = ("ag" if coll == "allgather" else "a2a") if self.coll_abbreviated else coll
+        suffix = ({"allgather": "ag", "reduce_scatter": "rs"}.get(coll, "a2a")
+                  if self.coll_abbreviated else coll)
         stem = self.stem + (f"_{self.scenario}" if self.scenario else "")
         return f"{stem}_{suffix}" + (f"_{sched}" if sched else "") + ".xml"
 
@@ -911,7 +912,7 @@ def main():
     ap.add_argument("--step", type=float, default=STEP, metavar="X",
                     help=f"multiplicative gap between consecutive sizes (default {STEP}); "
                          "2 doubles the number of points, 8 quarters it")
-    ap.add_argument("--coll", default="alltoall", choices=["alltoall", "allgather"])
+    ap.add_argument("--coll", default="alltoall", choices=["alltoall", "allgather", "reduce_scatter"])
     ap.add_argument("--l2ack", type=int, metavar="0|1",
                     help="ack mode: 0 is no-ack, nonzero turns acks on (default: the scratch's "
                          "own). Results land in a separate directory per mode, since it changes "
