@@ -335,6 +335,13 @@ struct Options {
     uint32_t sendCredits = 2;
     int64_t creditPostNs = 0;
     int64_t p2pCreditNs = 0;
+    // What has to be alike for RDMA and UET runs to be compared, as in
+    // rail_optimized_256gpu_dual_plane.cc; the sweep's --match-uet sets all three. The defaults
+    // are the attributes' own, so a run without the flags is the run from before they existed.
+    // Applied by Validate(), which every scratch calls before it creates a node.
+    uint32_t switchBufferMB = 12;   // SwitchMmu::BufferBytes, PFC headroom included
+    uint32_t connWindowBytes = 0;   // CollectivesApplication::ConnWindowBytes; 0 = per-lane BDP
+    bool exactTiming = false;       // QbbNetDevice::ExactTxTime and RdmaHw::ExactPacing
     // Switches forward credits ahead of data, over RDMA and UET alike (CollectivesApplication's
     // CreditHighPrio). 0 is the model before 2026-12-14: credits in the data's class.
     bool creditHighPrio = true;
@@ -379,6 +386,9 @@ struct Options {
         cmd.AddValue("correctness", "Run the collective correctness check (cheap at these sizes, so on by default)", correctness);
         cmd.AddValue("protoChunkBytes", "Pipelining granularity in bytes; 0 disables pipelining", protoChunkBytes);
         cmd.AddValue("sendOverheadNs", "Per-message send overhead in ns: each message reaches the NIC this long after its send is posted (concurrently for messages posted together; ACKs never pay it). Negative = the scratch's derived value, where it has one", sendOverheadNs);
+        cmd.AddValue("switchBufferMB", "RDMA: packet buffer of a switch, PFC headroom included", switchBufferMB);
+        cmd.AddValue("connWindowBytes", "RDMA: unacknowledged bytes per connection between servers, over all its lanes together (0 = the path's bandwidth-delay product on each)", connWindowBytes);
+        cmd.AddValue("exactTiming", "Carry sub-nanosecond remainders of transmission times and pacing gaps over to the next packet, so that links and paced flows run at their nominal rate", exactTiming);
         cmd.AddValue("sendCredits", "Ops a connection lane may have outstanding until its receiver consumes them (MSCCL's FIFO: 2); 0 = no such limit", sendCredits);
         cmd.AddValue("creditPostNs", "With --sendCredits, RDMA: ns from the receiver consuming an op to its posting the 64-byte credit message (whose network trip is simulated)", creditPostNs);
         cmd.AddValue("creditHighPrio", "With --sendCredits: switches forward credits ahead of data (0 = in the data's class)", creditHighPrio);
@@ -421,6 +431,12 @@ struct Options {
             NS_FATAL_ERROR("Unknown --checkLog value '" << checkLog << "' (expected silent|minimal|verbose).");
         uet.Validate(flowId, nicSel);
         g_qlenRows = qlenRows;
+        // Defaults for objects the topology creates, so they must precede its first node.
+        if (switchBufferMB < 1 || switchBufferMB > 4095)
+            NS_FATAL_ERROR("--switchBufferMB=" << switchBufferMB << ": expected 1 to 4095.");
+        Config::SetDefault("ns3::SwitchMmu::BufferBytes", UintegerValue(switchBufferMB << 20));
+        Config::SetDefault("ns3::QbbNetDevice::ExactTxTime", BooleanValue(exactTiming));
+        Config::SetDefault("ns3::RdmaHw::ExactPacing", BooleanValue(exactTiming));
     }
 
     // Must run after the links are installed (so the helpers' own Mtu/DataRate are already
@@ -562,6 +578,7 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
         NS_FATAL_ERROR("--creditPostNs=" << opt.creditPostNs << " and --p2pCreditNs=" << opt.p2pCreditNs
             << " must be >= 0.");
     app_helper.SetAttribute("SendCredits", UintegerValue(opt.sendCredits));
+    app_helper.SetAttribute("ConnWindowBytes", UintegerValue(opt.connWindowBytes));
     app_helper.SetAttribute("CreditPostDelay", TimeValue(NanoSeconds(opt.creditPostNs)));
     // Set only to turn it off, so that an NS_ATTRIBUTE_DEFAULT still reaches a run without the flag.
     if (!opt.creditHighPrio) app_helper.SetAttribute("CreditHighPrio", BooleanValue(false));

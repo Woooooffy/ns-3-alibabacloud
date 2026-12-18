@@ -345,6 +345,8 @@ PROGRAM_DEFAULTS = {
     # front of a ~195 Gbps IB NIC. Staging bounds a GPU, and it is the link the per-NIC trace
     # samples, so both numbers are the staging rate.
     "testbed_3node": dict(host_tx_gbps=65.0, nic_line_gbps=65.0),
+    # One 400Gbps NIC per GPU into its rack switch, not dual-plane's 2 x 400Gbps.
+    "pod_tapered_256gpu": dict(host_tx_gbps=400.0, nic_line_gbps=400.0),
 }
 
 
