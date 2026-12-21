@@ -502,8 +502,9 @@ namespace ns3
 	  	strncpy(mscclAlgo->name, name, MSCCL_MAX_ALGO_NAME);
 			mscclAlgo->collectiveType = collType;
 
-			int blockExists[MSCCL_MAX_NUM_THREAD_BLOCKS];
-      memset(blockExists, 0, sizeof(int[MSCCL_MAX_NUM_THREAD_BLOCKS]));
+			// static: MSCCL_MAX_NUM_THREAD_BLOCKS ints (128 KB) would sit on the stack once per GPU parsed
+			static int blockExists[MSCCL_MAX_NUM_THREAD_BLOCKS];
+      memset(blockExists, 0, sizeof(blockExists));
 
     	/* ---- Iterate over <tb> ---- */
     	for (xmlNodePtr tb = gpu->children; tb; tb = tb->next) {

@@ -25,11 +25,15 @@ namespace ns3 {
 // Not an SM count: the real runtime stores the id in a plain int, so there is no narrower
 // hardware ceiling to mirror here. One threadblock per connection means the count grows with
 // peers x channels -- OptCCL AllToAll on rail_optimized_256gpu_dual_plane at K = 32 needs 1109 per
-// GPU, hence 1280. The static_assert below keeps MAXCHANNELS*MSCCL_MAX_NUM_THREAD_BLOCKS_PER_CHANNEL
-// at least this large, so the per-channel cap never binds before the total.
-#define MSCCL_MAX_NUM_THREAD_BLOCKS 1280
+// GPU, and on pod_tapered_256gpu, where a GPU has one NIC, 3165 already at K = 8. So 32768, the most
+// an int16_t id can number: per-GPU state is sized from the schedule (mscclAlgorithm::mscclTBs), and
+// only the parser's blockExists array and its scan are this long. Far above a real executor (msccl's
+// 32 x 32 = 1024): a schedule that needs it can only be simulated. The static_assert below keeps
+// MAXCHANNELS*MSCCL_MAX_NUM_THREAD_BLOCKS_PER_CHANNEL at least this large, so the per-channel cap never
+// binds before the total.
+#define MSCCL_MAX_NUM_THREAD_BLOCKS 32768
 // Threadblock ids are STORED as int16_t -- in mscclThreadBlock::dependentBid, and in the bid /
-// depbid locals threaded through collectives.cc -- which comfortably covers the 0..1279 range
+// depbid locals threaded through collectives.cc -- which covers exactly the 0..32767 range
 // MSCCL_MAX_NUM_THREAD_BLOCKS allows; the static_assert below keeps that honest if either bound
 // ever changes.
 #define MSCCL_MAX_THREAD_BLOCK_ID (MSCCL_MAX_NUM_THREAD_BLOCKS - 1)
@@ -51,6 +55,7 @@ namespace ns3 {
 
 static_assert(MAXCHANNELS*MSCCL_MAX_NUM_THREAD_BLOCKS_PER_CHANNEL >= MSCCL_MAX_NUM_THREAD_BLOCKS);
 static_assert(MAXCHANNELS - 1 <= INT16_MAX, "channel ids are stored as int16_t");
+static_assert(MSCCL_MAX_THREAD_BLOCK_ID <= INT16_MAX, "threadblock ids are stored as int16_t");
 // static_assert(MSCCL_MAX_NUM_STEPS <= 256, "MSCCL interpreter doesn't allow for more than nthreads dependences");
 
 #define MSCCL_INPUT_BUFFER 0
