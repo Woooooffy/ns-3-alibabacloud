@@ -1124,9 +1124,13 @@ namespace ns3
 										<< " one route, since switches forward on the id alone.");
 									return AlgoParseResult::INVALID_USE_ERROR;
 								}
-								if (prev == m_flowEndpoints.end() || prev->second.srcGpu == (uint32_t) gpuId)
+								if (prev == m_flowEndpoints.end() || prev->second.srcGpu == (uint32_t) gpuId){
+									std::set<int> chans;
+									if (prev != m_flowEndpoints.end()) chans = prev->second.chans;
+									chans.insert(channelId);
 									m_flowEndpoints[mscclFlowId] = FlowEndpoints{
-										(uint32_t) gpuId, (int16_t) sendpeer, channelId, tbPeers};
+										(uint32_t) gpuId, (int16_t) sendpeer, channelId, tbPeers, chans};
+								}
 							}
 							// The channel's send-peer summary describes unicast connections only; a
 							// multicast has no single peer to file it under (see the commit below).
@@ -1636,7 +1640,10 @@ namespace ns3
 		// topology built so far does that, and taking the first keeps the flow on the dictated
 		// path either way (both ports reach the same switch).
 		uint32_t nic = facing->second.front();
-		ConnectionKey key{ep->second.srcGpu, ep->second.peer, ep->second.chan,
+		// A route spread over several channels (ncclize --max-steps-per-tb) carries one flow id on
+		// each of their connections: every one of them must enter on the flow's NIC.
+		for (int chan : ep->second.chans){
+		ConnectionKey key{ep->second.srcGpu, ep->second.peer, chan,
 			ep->second.peer == MSCCL_PEER_MULTICAST ? ep->second.peers : std::vector<int16_t>()};
 		auto [it, inserted] = m_scheduledNic.emplace(key, nic);
 		if (!inserted && it->second != nic && m_scheduledNicConflicts.insert(key).second){
@@ -1649,6 +1656,7 @@ namespace ns3
 				<< "different NICs (ifIndex " << it->second << " and " << nic << "). One RDMA "
 				<< "connection can only use one NIC, so this connection will keep RdmaHw's ECMP "
 				<< "hashing instead. Re-solve with the plane held constant per (src, dst, channel).");
+		}
 		}
 	}
 

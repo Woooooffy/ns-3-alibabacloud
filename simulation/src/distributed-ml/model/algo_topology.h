@@ -96,6 +96,7 @@ namespace ns3
 			int16_t peer;                // the tb's sendpeer: a rank, or MSCCL_PEER_MULTICAST
 			int chan;
 			std::vector<int16_t> peers;  // every receiver, ascending (one entry for a unicast)
+			std::set<int> chans;         // every channel the sender carries this flow on
 		};
 		// (sender gpu id, peer, channel) -- the identity of one persistent RDMA connection,
 		// which is the granularity at which a NIC can be pinned (RdmaHw binds a qp to one NIC
