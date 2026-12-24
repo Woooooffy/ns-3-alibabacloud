@@ -97,8 +97,7 @@ def parse_args(argv):
 
     parser_configure = sub_parser.add_parser('configure',
                                              help='Try "./ns3 configure --help" for more configuration options')
-    parser_configure.add_argument('configure',
-                                  action='store_true', default=False)
+    parser_configure.set_defaults(configure=True)  # was a positional store_true, which Python 3.14 refuses
     parser_configure.add_argument('-d', '--build-profile',
                                   help='Build profile',
                                   dest='build_profile',
@@ -192,13 +191,13 @@ def parse_args(argv):
                                   action="store_true", default=None, dest="trace_cmake_perf")
 
     parser_clean = sub_parser.add_parser('clean', help='Removes files created by ns3')
-    parser_clean.add_argument('clean', action="store_true", default=False)
+    parser_clean.set_defaults(clean=True)  # was a positional store_true, which Python 3.14 refuses
 
     parser_install = sub_parser.add_parser('install', help='Install ns-3')
-    parser_install.add_argument('install', action="store_true", default=False)
+    parser_install.set_defaults(install=True)  # was a positional store_true, which Python 3.14 refuses
 
     parser_uninstall = sub_parser.add_parser('uninstall', help='Uninstall ns-3')
-    parser_uninstall.add_argument('uninstall', action="store_true", default=False)
+    parser_uninstall.set_defaults(uninstall=True)  # was a positional store_true, which Python 3.14 refuses
 
     parser_run = sub_parser.add_parser('run',
                                        help='Try "./ns3 run --help" for more runtime options')
@@ -238,9 +237,7 @@ def parse_args(argv):
 
     parser_shell = sub_parser.add_parser('shell',
                                          help='Try "./ns3 shell --help" for more runtime options')
-    parser_shell.add_argument('shell',
-                              help='Export necessary environment variables and open a shell',
-                              action="store_true", default=False)
+    parser_shell.set_defaults(shell=True)  # was a positional store_true, which Python 3.14 refuses
 
     parser_docs = sub_parser.add_parser('docs',
                                         help='Try "./ns3 docs --help" for more documentation options')
