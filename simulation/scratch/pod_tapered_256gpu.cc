@@ -7,7 +7,7 @@
 // aggregation cut binds direct unicast (~5x the ingress bound), while relay and switch multicast
 // still reach the ingress bound.
 //
-//     gpu <-1800 GB/s-> nvsw (one per host)
+//     gpu <-900 GB/s each way-> nvsw (one per host; B200 NVLink 5. 1800 each way until 2026-12-25)
 //     gpu <-400G-> rtsw <-4 x 400G-> ctsw (each of 4 in its pod) <-C x 400G-> atsw (each of 2)
 //
 // Every link is 700 ns, as in rail_optimized_256gpu*.cc. Each bundle is cabled as parallel
@@ -74,7 +74,7 @@ int main(int argc, char *argv[]) {
     QbbHelper link_helper0;
     link_helper0.SetDeviceAttribute("Mtu", UintegerValue(4096));
     link_helper0.SetChannelAttribute("Delay", StringValue("700ns"));
-    link_helper0.SetDeviceAttribute("DataRate", StringValue("1800GBps"));
+    link_helper0.SetDeviceAttribute("DataRate", StringValue("900GBps"));
 
     QbbHelper link_helper1;
     link_helper1.SetDeviceAttribute("Mtu", UintegerValue(4096));
