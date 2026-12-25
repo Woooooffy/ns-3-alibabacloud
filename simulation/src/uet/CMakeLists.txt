@@ -55,22 +55,54 @@ foreach(file ${htsim_files})
   list(APPEND htsim_sources ${htsim}/${file})
 endforeach()
 
-# One fix to the transport, in a copy: the submodule stays as it is. When a packet times out,
-# UecSrc::rtxTimerExpired queues it for retransmission, which may send it at once, and then asks the
-# NIC for a port to send it on. With one port the NIC is busy by then. With several it can offer an
-# idle one, and sendRtxPacket aborts because nothing is queued any more. The added condition is false
-# only there, so no run that worked before changes.
-set(uec_bug "bool bytes_sent = sendRtxPacket(*route);")
-set(uec_fix "bool bytes_sent = !_rtx_queue.empty() && sendRtxPacket(*route);")
+# Two fixes to the transport, in a copy: the submodule stays as it is. Each text must occur in
+# uec.cpp, or the configure step stops.
 file(READ ${htsim}/uec.cpp uec_source)
-string(FIND "${uec_source}" "${uec_bug}" found)
-if(found EQUAL -1)
-  message(
-    FATAL_ERROR
-      "uet-htsim's uec.cpp has changed: see whether UecSrc::rtxTimerExpired still needs the fix in src/uet/CMakeLists.txt"
-  )
-endif()
-string(REPLACE "${uec_bug}" "${uec_fix}" uec_source "${uec_source}")
+function(uec_fix where from to)
+  string(FIND "${uec_source}" "${from}" found)
+  if(found EQUAL -1)
+    message(
+      FATAL_ERROR
+        "uet-htsim's uec.cpp has changed: see whether ${where} still needs its fix in src/uet/CMakeLists.txt"
+    )
+  endif()
+  string(REPLACE "${from}" "${to}" fixed "${uec_source}")
+  set(uec_source "${fixed}" PARENT_SCOPE)
+endfunction()
+
+# 1. When a packet times out, UecSrc::rtxTimerExpired queues it for retransmission, which may send it
+# at once, and then asks the NIC for a port to send it on. With one port the NIC is busy by then. With
+# several it can offer an idle one, and sendRtxPacket aborts because nothing is queued any more. The
+# added condition is false only there, so no run that worked before changes.
+uec_fix(
+  UecSrc::rtxTimerExpired
+  "bool bytes_sent = sendRtxPacket(*route);"
+  "bool bytes_sent = !_rtx_queue.empty() && sendRtxPacket(*route);"
+)
+
+# 2. UecSrc::processNack times a NACK against the send record of its PSN. A NACK, unlike an ACK, does
+# not say which copy it answers, and once the PSN was resent the record is the newest copy's: a NACK
+# for an older copy arriving just after a resend gives an RTT near 0. update_base_rtt then lowers the
+# base RTT, and the BDP with it, to 0, and fulfill_adjustment fails its assert(_bdp > 0) (pod256
+# OptCCL AllToAll at 1-16 KB, 2026-12-24: samples of 0-642 ps on PSNs resent 68-76 times). As
+# processAck does with validateSendTs, a NACK's RTT is used, for the base RTT and for the delay, only
+# if its PSN was sent once.
+uec_fix(
+  UecSrc::processNack
+  [=[if (update_base_rtt_on_nack) {
+        update_base_rtt(raw_rtt);]=]
+  [=[auto nack_rtx = _rtx_times.find(seqno);
+    bool nack_ts_valid = nack_rtx != _rtx_times.end() && nack_rtx->second == 0;
+    if (update_base_rtt_on_nack && nack_ts_valid) {
+        update_base_rtt(raw_rtt);]=]
+)
+uec_fix(
+  UecSrc::processNack
+  [=[if(raw_rtt >= _base_rtt) {
+        update_delay(raw_rtt, false, true);]=]
+  [=[if(nack_ts_valid && raw_rtt >= _base_rtt) {
+        update_delay(raw_rtt, false, true);]=]
+)
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/uec.cpp.new "${uec_source}")
 configure_file(
   ${CMAKE_CURRENT_BINARY_DIR}/uec.cpp.new ${CMAKE_CURRENT_BINARY_DIR}/uec.cpp COPYONLY
