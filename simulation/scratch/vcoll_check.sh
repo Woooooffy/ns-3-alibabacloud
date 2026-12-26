@@ -26,7 +26,8 @@ run() { # <scratch name> <options>: its whole output in $out
         \( -name "ns3*-$1" -o -name "ns3*-$1-*" \) 2>/dev/null | head -1)"
     [[ -n "$bin" ]] || { echo "$1 is not built." >&2; exit 2; }
     shift
-    "$bin" --label="$tag" --qlenRows=0 "$@" >"$out" 2>&1
+    # The outer redirection hides bash's own "Abort trap", which every refused run ends in.
+    { "$bin" --label="$tag" --qlenRows=0 "$@" >"$out" 2>&1; } 2>/dev/null
 }
 passed=0 failed=0 skipped=0
 ok() { echo "ok       $1"; ((passed++)); }
