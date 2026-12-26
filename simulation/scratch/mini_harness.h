@@ -40,6 +40,7 @@
 #include <sys/stat.h>
 #include <cstdio>
 #include <cstdint>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -192,10 +193,15 @@ struct Options {
     // GPUs in the topology, used only in the banner and to size the default log label.
     uint32_t ranks = 0;
 
-    uint64_t inputBytes = (1ull << 20);
+    static constexpr uint64_t kDefaultInputBytes = 1ull << 20;
+    uint64_t inputBytes = kDefaultInputBytes;
+    // allgatherv and alltoallv only, in place of inputBytes: ranks there have inputs of different
+    // sizes, which the schedule fixes. This multiplies its chunk size, and so every transfer,
+    // leaving the ratios between ranks, the routes and the order of steps as solved.
+    double sizeScale = 1.0;
     // label distinguishes output files between runs, e.g. --label=with_rate vs --label=no_rate
     std::string label;
-    // Collective to run: allgather | alltoall. Spelled the same way as in the big scratches
+    // Collective to run: allgather | alltoall | ... (Validate lists them all). Spelled the same way as in the big scratches
     // (and as sweep_dual_plane_features.py passes it) so the sweep driver needs no special
     // case, even though the TE-CCL files themselves are named with the short suffix that
     // CollSuffix() maps this to.
@@ -367,8 +373,9 @@ struct Options {
 
     void AddTo(CommandLine& cmd) {
         cmd.AddValue("inputBytes", "Total input size in bytes (one rank's whole input)", inputBytes);
+        cmd.AddValue("sizeScale", "allgatherv/alltoallv, in place of --inputBytes: multiplies the chunk size the schedule was solved for (1 = as solved)", sizeScale);
         cmd.AddValue("label", "Suffix for the congestion-monitor output CSVs", label);
-        cmd.AddValue("coll", "Collective to run: allgather | alltoall | reduce_scatter | reduce", coll);
+        cmd.AddValue("coll", "Collective to run: allgather | alltoall | reduce_scatter | reduce | allgatherv | alltoallv", coll);
         cmd.AddValue("root", "Root rank of --coll=reduce", root);
         cmd.AddValue("rate", "Use the rate-annotated XML (false = the _no_rate ablation)", rate);
         cmd.AddValue("rateTargeting", "Treat per-flow XML rates as targets, not just caps", rateTargeting);
@@ -411,9 +418,13 @@ struct Options {
         if (coll == "allgather") return "ag";
         if (coll == "reduce_scatter") return "rs";
         if (coll == "reduce") return "red";
+        if (coll == "allgatherv") return "agv";
+        if (coll == "alltoallv") return "a2av";
         return "a2a";
     }
     bool IsAllgather() const { return coll == "allgather"; }
+    // Ranks have different sizes, given by the XML's .layout.json.
+    bool IsV() const { return coll == "allgatherv" || coll == "alltoallv"; }
 
     void Validate() {
         // Traces in logs/ are keyed by label, and two scenarios of the same scratch would
@@ -423,8 +434,15 @@ struct Options {
         if (!scenario.empty() && label == stem) label = stem + "_" + scenario;
         if (nicSel != "schedule" && nicSel != "merged" && nicSel != "rr")
             NS_FATAL_ERROR("Unknown --nicSel value '" << nicSel << "' (expected schedule|merged|rr).");
-        if (coll != "allgather" && coll != "alltoall" && coll != "reduce_scatter" && coll != "reduce")
-            NS_FATAL_ERROR("Unknown --coll value '" << coll << "' (expected allgather|alltoall|reduce_scatter|reduce).");
+        if (coll != "allgather" && coll != "alltoall" && coll != "reduce_scatter" && coll != "reduce" && !IsV())
+            NS_FATAL_ERROR("Unknown --coll value '" << coll << "' (expected allgather|alltoall|reduce_scatter|reduce|allgatherv|alltoallv).");
+        if (!(sizeScale > 0) || !std::isfinite(sizeScale))
+            NS_FATAL_ERROR("--sizeScale=" << sizeScale << " must be positive.");
+        if (IsV() && inputBytes != kDefaultInputBytes)
+            NS_FATAL_ERROR("--coll=" << coll << " takes no --inputBytes: its ranks have different sizes, which the"
+                " schedule fixes. Scale them all with --sizeScale.");
+        if (!IsV() && sizeScale != 1.0)
+            NS_FATAL_ERROR("--sizeScale is for allgatherv and alltoallv; size a " << coll << " with --inputBytes.");
         if (mcast != "agg" && mcast != "ud")
             NS_FATAL_ERROR("Unknown --mcast value '" << mcast << "' (expected agg|ud).");
         if (checkLog != "silent" && checkLog != "minimal" && checkLog != "verbose")
@@ -495,6 +513,10 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
     // otherwise surface far downstream (zero input chunks) with NS_LOG_ERROR off by default.
     if (result != AlgoParseResult::ALGO_PARSE_SUCCESS)
         NS_FATAL_ERROR("Encountered issue in parsing XML algorithm " << XML_ALGO << ", error code " << result);
+    // Null for a fixed-size collective.
+    const CollectiveLayout* layout = topo.GetLayout();
+    if ((opt.IsV() || layout) && topo.GetCollName() != opt.coll)
+        NS_FATAL_ERROR("--coll=" << opt.coll << ", but " << XML_ALGO << " is an " << topo.GetCollName() << ".");
     // The JSON feeds two independent consumers, so it is parsed whenever EITHER wants it, with
     // each effect switched on separately. --flowId=0 --nicSel=schedule is a real configuration:
     // plain ECMP switches, but each connection still injected on the NIC the schedule chose.
@@ -535,12 +557,14 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
 
     // Chunk count and participant set come straight from the parsed algorithm, so ChunkSize
     // and the tester can never drift from the XML, and swapping XMLs needs no source edit.
-    const int N_CHUNKS = topo.GetNInputChunks();
+    // A variable-size collective has no one input chunk count; its layout gives the chunk size.
+    const int N_CHUNKS = layout ? 0 : topo.GetNInputChunks();
     // The collective's rank count is the DATA participants, not everything that runs: a
     // partial-participation solve may route through idle GPUs, and those relays carry no
     // slice of their own. Counting them here would inflate the algbw denominator by the
     // bytes of ranks that never had any.
-    const int N_NODES = (int) topo.GetDataGpuIds().size();
+    // A variable-size participant may have nothing to exchange, and so not run at all.
+    const int N_NODES = layout ? (int) layout->gpus.size() : (int) topo.GetDataGpuIds().size();
     const int N_RELAYS = (int) topo.GetRelayGpuIds().size();
     if (N_NODES <= 0)
         NS_FATAL_ERROR("Parsed algorithm has no GPU with input chunks; check " << XML_ALGO << ".");
@@ -551,9 +575,13 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
     }
     // Fatal rather than NS_ASSERT: these two are configuration mistakes, and an assert is
     // compiled out of an optimized build -- which is the build a sweep runs.
-    if (N_CHUNKS <= 0)
+    if (!layout && N_CHUNKS <= 0)
         NS_FATAL_ERROR("Parsed algorithm reports zero input chunks; check " << XML_ALGO << ".");
-    const int CHUNK_SIZE = (INPUT_BYTES / N_CHUNKS) / DataType::GetSizeBytes(dtype);
+    // A solved chunk need not be a whole number of elements (hetero case 1c's is 2671875 bytes);
+    // round to the nearest, and keep at least one.
+    const int CHUNK_SIZE = layout
+        ? (int) std::max(1LL, std::llround(layout->chunkBytes * opt.sizeScale / DataType::GetSizeBytes(dtype)))
+        : (int) ((INPUT_BYTES / N_CHUNKS) / DataType::GetSizeBytes(dtype));
     // A chunk of zero elements moves no bytes and makes the whole run vacuous, which at these
     // chunk counts (8, 32, 48) is an easy mistake to make: anything below 4 bytes per chunk
     // rounds away entirely, and the run then reports a suspiciously fast time for no traffic.
@@ -628,7 +656,16 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
     tester.SetMaxMismatches(opt.maxMismatches);
     const bool isAllgather = opt.IsAllgather();
     if (opt.correctness) {
-        if (isAllgather)                    tester.SetupAllgather(topo, CHUNK_SIZE * N_CHUNKS);
+        if (layout) {
+            const double gb = CollectiveTester::BufferEltsV(topo, CHUNK_SIZE) * 4.0 / 1e9;
+            constexpr double kMaxGb = 16;
+            if (gb > kMaxGb)
+                NS_FATAL_ERROR("The correctness check would allocate " << gb << " GB of buffers (limit " << kMaxGb
+                    << "). Check at a smaller size, e.g. --sizeScale=" << opt.sizeScale / 64
+                    << ", and time this one with --correctness=0.");
+            tester.SetupV(topo, CHUNK_SIZE);
+        }
+        else if (isAllgather)               tester.SetupAllgather(topo, CHUNK_SIZE * N_CHUNKS);
         else if (opt.coll == "reduce_scatter") tester.SetupReduceScatter(topo, CHUNK_SIZE * N_CHUNKS);
         else if (opt.coll == "reduce")      tester.SetupReduce(topo, CHUNK_SIZE * N_CHUNKS, opt.root);
         else                                tester.SetupAlltoall(topo, CHUNK_SIZE * N_CHUNKS);
@@ -824,6 +861,9 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
             simTime = std::max(simTime, app->GetLastStepTime());
         }
     }
+    if (layout)
+        std::cout << "Size: " << opt.sizeScale << " x the solved one, " << (uint64_t) CHUNK_SIZE * DataType::GetSizeBytes(dtype)
+                  << " bytes per chunk" << std::endl;
     std::cout << "Total simulated time: " << simTime.GetNanoSeconds() << " nanoseconds" << std::endl;
     std::cout << "Simulator end (last event of any kind): " << Simulator::Now().GetNanoSeconds()
               << " nanoseconds" << std::endl;
@@ -881,11 +921,30 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
 
     // algorithm bandwidth: total data moved per rank / time
     const std::string collName = opt.coll;
+    double algBytes = (double) INPUT_BYTES * N_NODES;
+    if (layout) {
+        // nccl-tests' definition, which TE-CCL reports too: the most any rank sends or receives, in
+        // requested bytes (no padding), its own part included. For allgatherv that is the whole
+        // output, as for allgather above. For alltoallv it is one rank's bytes, where the alltoall
+        // line above counts all ranks'; the second line gives that figure.
+        double most = 0, all = 0;
+        for (const auto& [id, g] : layout->gpus) {
+            most = std::max({most, g.sendBytes, g.recvBytes});
+            all += g.sendBytes;
+        }
+        // The size actually run, after rounding the chunk.
+        const double ran = CHUNK_SIZE * (double) DataType::GetSizeBytes(dtype) / layout->chunkBytes;
+        algBytes = most * ran;
+        if (opt.coll == "alltoallv")
+            std::cout << collName << " aggregate throughput, all ranks: "
+                      << all * ran / simTime.GetSeconds() / 1e9 << " GB/s" << std::endl;
+    }
     std::cout << collName << " algorithm bandwidth: "
-              << (double) INPUT_BYTES * N_NODES / simTime.GetSeconds() / 1e9 << " GB/s" << std::endl;
+              << algBytes / simTime.GetSeconds() / 1e9 << " GB/s" << std::endl;
     if (opt.correctness) {
         CollectiveTestResult res =
-              isAllgather                    ? tester.VerifyAllgather(topo, CHUNK_SIZE * N_CHUNKS)
+              layout                         ? tester.VerifyV(topo, CHUNK_SIZE)
+            : isAllgather                    ? tester.VerifyAllgather(topo, CHUNK_SIZE * N_CHUNKS)
             : opt.coll == "reduce_scatter"   ? tester.VerifyReduceScatter(topo, CHUNK_SIZE * N_CHUNKS)
             : opt.coll == "reduce"           ? tester.VerifyReduce(topo, CHUNK_SIZE * N_CHUNKS, opt.root)
             :                                  tester.VerifyAlltoall(topo, CHUNK_SIZE * N_CHUNKS);
