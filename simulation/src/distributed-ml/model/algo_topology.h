@@ -3,8 +3,11 @@
 
 #include "gpu.h"
 #include "msccl.h"
+#include "collective-layout.h"
 #include <map>
+#include <optional>
 #include <set>
+#include <string>
 #include <tuple>
 #include <vector>
 #include "ns3/core-module.h"
@@ -47,7 +50,16 @@ namespace ns3
 		// contributes. For alltoall this coincides with nchunksperloop; for allgather it does
 		// not (there nchunksperloop == ngpus * i_chunks), so use this rather than
 		// GetNChunksPerLoop() to drive the tester.
-		int GetNInputChunks() const { return m_nInputChunks; }
+		// A variable-size collective has no such number, so there this is an error: see GetLayout().
+		int GetNInputChunks() const {
+			if (m_layout) NS_FATAL_ERROR("An " << m_collName << " has no one input chunk count; use GetLayout().");
+			return m_nInputChunks;
+		}
+		// What each GPU of an allgatherv or alltoallv holds, from the XML's .layout.json. Null for a
+		// fixed-size collective.
+		const CollectiveLayout* GetLayout() const { return m_layout ? &*m_layout : nullptr; }
+		// The XML's `coll`.
+		const std::string& GetCollName() const { return m_collName; }
 		// Largest per-GPU s_chunks over the active GPUs. The scratch buffer the tester allocates
 		// must hold this many chunks, otherwise steps staging into high scratch offsets trip the
 		// bounds check in CollectivesApplication::GetBufferPtrRawBytes.
@@ -58,7 +70,8 @@ namespace ns3
 		// GPUs that RUN, so they are the ones an application must be installed on; any other
 		// GPU in the container is passive for this algorithm.
 		const std::vector<int>& GetActiveGpuIds() const { return m_activeGpuIds; }
-		// The active GPUs that hold a slice of the collective (i_chunks > 0), ascending. On a
+		// The active GPUs that hold a slice of the collective (i_chunks > 0, or for a variable-size
+		// collective, listed in the layout: one that only receives has no input), ascending. On a
 		// whole-topology solve this equals GetActiveGpuIds(); on a partial-participation one it
 		// is the subset the collective is actually defined over, and it is THIS count and
 		// ordering that the buffer layout is numbered by -- see GetRelayGpuIds().
@@ -162,6 +175,8 @@ namespace ns3
 		int m_nMergeRecvSteps = 0;           // receive steps in those threadblocks
 		std::map<uint32_t, ReduceTreeUse> m_reduceTrees; // flow id -> in-switch reduction
 		int m_nInputChunks = 0;              // per-GPU input chunk count (i_chunks); tester n_chunks
+		std::optional<CollectiveLayout> m_layout; // set for a variable-size collective only
+		std::string m_collName;              // coll from the <algo> root
 		int m_nScratchChunks = 0;            // max per-GPU scratch chunk count (s_chunks) over active GPUs
 		int m_nChunksPerLoop = 0;            // nchunksperloop from the <algo> root
 		int m_nChannels = 0;                 // nchannels from the <algo> root
@@ -217,6 +232,6 @@ namespace ns3
 	};
 
 	AlgoParseResult mscclGetBufferType(const char* str, uint8_t* output);
-	AlgoParseResult mscclCheckBufferBounds(int bufferType, int offset, int nInputChunks, int nOutputChunks, int nScratchChunks);
+	AlgoParseResult mscclCheckBufferBounds(int bufferType, int offset, int nInputChunks, int nOutputChunks, int nScratchChunks, int cnt = 1);
 }
 #endif

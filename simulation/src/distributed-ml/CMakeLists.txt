@@ -26,6 +26,7 @@ build_lib(
     SOURCE_FILES model/distributed-training.cc
 								 model/gpu.cc
                  model/algo_topology.cc
+                 model/collective-layout.cc
 								 model/collectives.cc
 								 model/fabric-connection.cc
 								 model/uet-transport.cc
@@ -39,6 +40,7 @@ build_lib(
 								 model/msccl.h
 								 model/gpu.h
                  model/algo_topology.h
+                 model/collective-layout.h
 								 model/collectives.h
 								 model/fabric-connection.h
 								 model/uet-transport.h

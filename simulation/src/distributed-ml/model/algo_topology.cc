@@ -10,7 +10,9 @@
 #include "ns3/global-value.h"
 #include "ns3/boolean.h"
 #include <algorithm>
+#include <cstdlib>
 #include <fstream>
+#include <iostream>
 #include <memory>
 #include <sstream>
 #include <vector>
@@ -108,19 +110,22 @@ namespace ns3
   	return AlgoParseResult::ALGO_PARSE_SUCCESS;
 	}
 
-	AlgoParseResult mscclCheckBufferBounds(int bufferType, int offset, int nInputChunks, int nOutputChunks, int nScratchChunks){
+	AlgoParseResult mscclCheckBufferBounds(int bufferType, int offset, int nInputChunks, int nOutputChunks, int nScratchChunks, int cnt){
+		// The last chunk touched. Only variable-size collectives pass a cnt; the rest check the first
+		// chunk alone, as they always have. -1 is "no offset".
+		const int last = offset < 0 ? offset : offset + cnt - 1;
   	if (bufferType == MSCCL_INPUT_BUFFER){
-    	if (offset < -1 || offset >= nInputChunks){
+    	if (offset < -1 || last >= nInputChunks){
       	NS_LOG_WARN("Incorrect offset set for input buffer: offset: " << offset << ", maximum allowed: " << nInputChunks);
       return AlgoParseResult::INVALID_USE_ERROR;
     }
   	} else if (bufferType == MSCCL_OUTPUT_BUFFER){
-    	if (offset < -1 || offset >= nOutputChunks){
+    	if (offset < -1 || last >= nOutputChunks){
       	NS_LOG_WARN("Incorrect offset set for output buffer: offset: " << offset << ", maximum allowed: " << nOutputChunks);
       	return AlgoParseResult::INVALID_USE_ERROR;
    		}
   	} else if (bufferType == MSCCL_SCRATCH_BUFFER){
-    	if (offset < -1 || offset >= nScratchChunks){
+    	if (offset < -1 || last >= nScratchChunks){
       	NS_LOG_WARN("Incorrect offset set for scratch buffer: offset: " << offset << ", maximum allowed: " << nScratchChunks);
       	return AlgoParseResult::INVALID_USE_ERROR;
     	}
@@ -129,6 +134,13 @@ namespace ns3
 	}
 
 	#ifdef HAVE_LIBXML2
+	// Refuses a variable-size collective's XML. On stderr because an optimized build compiles out
+	// NS_LOG_UNCOND too, which would leave only "error code 4".
+	static AlgoParseResult RefuseXml(const std::string& why){
+		std::cerr << "Algorithm XML: " << why << std::endl;
+		return AlgoParseResult::INVALID_USE_ERROR;
+	}
+
 	// Strict integer list for the <tb> send/recv attributes: comma-separated, each token a whole
 	// base-10 integer (surrounding blanks allowed), no empty tokens. These used to go through
 	// atoi, which reads a multicast's send="2,3" as 2 and silently drops every other receiver --
@@ -388,6 +400,7 @@ namespace ns3
 		m_nChannels = nChannels;
 		m_nChunksPerLoop = nChunksPerLoop;
 		m_nInputChunks = 0;
+		m_layout.reset();
 		m_nScratchChunks = 0;
 		m_activeGpuIds.clear();
 		m_dataGpuIds.clear();
@@ -395,6 +408,7 @@ namespace ns3
 		const char*  collectiveType;
 		CollectiveType collType;
 		XML_GET_PROP_STR(root, "coll", collectiveType);
+		m_collName = collectiveType;
 		//int inputNChunksMultiplier = 1;
   	//int outputNChunksMultiplier = 1;
   	if (strcmp(collectiveType, "allreduce") == 0){
@@ -415,10 +429,35 @@ namespace ns3
 		//	outputNChunksMultiplier = nRanks;
 	  } else if (strcmp(collectiveType, "custom") == 0){
 			collType = CollectiveType::CUSTOM;
+	  } else if (strcmp(collectiveType, "allgatherv") == 0){
+			collType = CollectiveType::ALLGATHERV;
+	  } else if (strcmp(collectiveType, "alltoallv") == 0){
+			collType = CollectiveType::ALLTOALLV;
+	  } else if (strcmp(collectiveType, "reduce_scatterv") == 0){
+			return RefuseXml("reduce_scatterv is not supported; of the variable-size collectives, only allgatherv and alltoallv are.");
 	  } else {
 			NS_LOG_WARN("MSCCL: collective type " << collectiveType << " is not supported.");
     	return AlgoParseResult::INVALID_USE_ERROR;
   	}
+
+		// A variable-size collective: every chunk has `chunkbytes` bytes and each GPU its own number of
+		// them, which the layout file next to the XML describes.
+		if (collType == CollectiveType::ALLGATHERV || collType == CollectiveType::ALLTOALLV){
+			CollectiveLayout layout;
+			std::string err;
+			if (!LoadCollectiveLayout(std::string(file_path) + ".layout.json", m_collName, layout, err)) return RefuseXml(err);
+			xmlChar* v = xmlGetProp(root, BAD_CAST "chunkbytes");
+			if (!v) return RefuseXml(m_collName + " without a chunkbytes attribute.");
+			const double chunkBytes = strtod((const char*) v, nullptr);
+			xmlFree(v);
+			if (chunkBytes != layout.chunkBytes){
+				std::ostringstream o;
+				o << "its chunks are " << chunkBytes << " bytes, its layout's " << layout.chunkBytes << "; the two files are not from one solve.";
+				return RefuseXml(o.str());
+			}
+			m_layout = std::move(layout);
+		}
+		std::set<int> gpusInXml;
 
 		// In place (inplace="1" and --MscclInPlace=1; see g_mscclInPlace): the executor makes the output and the
 		// input one buffer. An AllGather's input chunk j is output chunk rank*C + j; a
@@ -478,6 +517,18 @@ namespace ns3
 		if (inPlace && collType == CollectiveType::ALLGATHER && iChunks == 0) iChunks = perRank;
     	XML_GET_PROP_INT(gpu, "o_chunks", oChunks);
     	XML_GET_PROP_INT(gpu, "s_chunks", sChunks);
+			gpusInXml.insert(gpuId);
+			if (m_layout){
+				auto it = m_layout->gpus.find(gpuId);
+				const int wantIn = it == m_layout->gpus.end() ? 0 : it->second.inputChunks;
+				const int wantOut = it == m_layout->gpus.end() ? 0 : it->second.outputChunks;
+				if (iChunks != wantIn || oChunks != wantOut){
+					std::ostringstream o;
+					o << "GPU " << gpuId << " has i_chunks " << iChunks << " and o_chunks " << oChunks << ", its layout "
+						<< wantIn << " and " << wantOut << "; the two files are not from one solve.";
+					return RefuseXml(o.str());
+				}
+			}
 
 			Ptr<GPU> gpuNode = DynamicCast<GPU, Node>(GetGpuNode(gpuId));
 			if (!gpuNode) return AlgoParseResult::INVALID_USE_ERROR;
@@ -1170,13 +1221,19 @@ namespace ns3
 							// mscclChannel->nchunksForRecvPeer[mscclChannel->nrecvPeers][count-1]++;
 						}
 
+						const int boundsCnt = m_layout ? count : 1;
+						auto stepName = [&]{
+							return "GPU " + std::to_string(gpuId) + " tb " + std::to_string(bid) + " step " + std::to_string(s) + " ";
+						};
 						if (checkSrc) {
-							res = mscclCheckBufferBounds(msccltran->srcbuffer, msccltran->srcoffset, iChunks, oChunks, sChunks);
-							if (res != AlgoParseResult::ALGO_PARSE_SUCCESS) return res;
+							res = mscclCheckBufferBounds(msccltran->srcbuffer, msccltran->srcoffset, iChunks, oChunks, sChunks, boundsCnt);
+							if (res != AlgoParseResult::ALGO_PARSE_SUCCESS)
+								return m_layout ? RefuseXml(stepName() + "reads past the end of its buffer.") : res;
 						}
 						if (checkDst) {
-							res = mscclCheckBufferBounds(msccltran->dstbuffer, msccltran->dstoffset, iChunks, oChunks, sChunks);
-							if (res != AlgoParseResult::ALGO_PARSE_SUCCESS) return res;
+							res = mscclCheckBufferBounds(msccltran->dstbuffer, msccltran->dstoffset, iChunks, oChunks, sChunks, boundsCnt);
+							if (res != AlgoParseResult::ALGO_PARSE_SUCCESS)
+								return m_layout ? RefuseXml(stepName() + "writes past the end of its buffer.") : res;
 						}
 
 						if (!continuationOfReductions){
@@ -1340,7 +1397,10 @@ namespace ns3
 			// over relays too, so every rank's output slice landed at the wrong offset.
 			if (mscclAlgo->nBlocks > 0){
 				m_activeGpuIds.push_back(gpuId);
-				if (iChunks > 0){
+				if (m_layout){
+					// A variable-size rank may have nothing to send and still be a participant.
+					(m_layout->gpus.count(gpuId) ? m_dataGpuIds : m_relayGpuIds).push_back(gpuId);
+				} else if (iChunks > 0){
 					m_dataGpuIds.push_back(gpuId);
 					// Symmetric collectives give every data rank the same i_chunks; warn if that
 					// assumption is violated rather than silently pick one. Relays are exempt --
@@ -1360,6 +1420,19 @@ namespace ns3
 				if (sChunks > m_nScratchChunks) m_nScratchChunks = sChunks;
 			}
     } // gpu
+		// A participant without threadblocks gets no application, so nothing later would notice bytes
+		// it should have sent or received.
+		if (m_layout){
+			std::set<int> exchanges;    // GPUs with bytes to or from another GPU
+			for (const auto& [id, g] : m_layout->gpus){
+				if (!gpusInXml.count(id)) return RefuseXml("GPU " + std::to_string(id) + " is in the layout but not in the XML.");
+				for (const auto& b : g.blocks)
+					if (b.src != id) exchanges.insert({id, b.src});
+			}
+			for (int id : m_activeGpuIds) exchanges.erase(id);
+			if (!exchanges.empty())
+				return RefuseXml("GPU " + std::to_string(*exchanges.begin()) + " has data to exchange but no threadblock.");
+		}
 		// Remote gates cross GPUs, so they can only be checked once every GPU is parsed. A
 		// waiter asking for the i-th notification from a rank that sends it fewer than i per pass
 		// would park forever -- and the event queue would simply drain, which reads as a finished
