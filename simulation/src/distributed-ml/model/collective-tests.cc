@@ -1,6 +1,8 @@
 #include "collective-tests.h"
 #include "algo_topology.h"
 #include <algorithm>
+#include <cstring>
+#include <map>
 namespace ns3{
 
 	CollectiveTester::CollectiveTester(ApplicationContainer& apps, bool verbose, std::ostream& log,
@@ -293,6 +295,92 @@ namespace ns3{
 
 	CollectiveTestResult CollectiveTester::VerifyAlltoall(AlgoTopology& topo, size_t input_elts){
 		return VerifyAlltoall(input_elts, topo.GetNInputChunks());
+	}
+
+	static size_t ScratchChunksOf(AlgoTopology& topo, int gpuId){
+		return (size_t) DynamicCast<GPU, Node>(topo.GetGpuNode(gpuId))->GetAlgo()->nScratchChunks;
+	}
+
+	// Where each GPU's input starts, in chunks, when all inputs are laid end to end.
+	static std::map<int, size_t> InputStarts(const CollectiveLayout& layout){
+		std::map<int, size_t> starts;
+		size_t at = 0;
+		for (const auto& [id, g] : layout.gpus){
+			starts[id] = at;
+			at += g.inputChunks;
+		}
+		return starts;
+	}
+
+	// The value of input element k in the order InputStarts gives. Never 0 (what an output is cleared
+	// to) below 2^32 elements; beyond that values repeat, 16 GB apart.
+	static inline int32_t ValueV(size_t k){ return (int32_t)(uint32_t)(k + 1); }
+
+	size_t CollectiveTester::BufferEltsV(AlgoTopology& topo, size_t chunk_elts){
+		size_t chunks = 0;
+		for (int id : topo.GetActiveGpuIds()){
+			auto it = topo.GetLayout()->gpus.find(id);
+			if (it != topo.GetLayout()->gpus.end()) chunks += (size_t) it->second.inputChunks + it->second.outputChunks;
+			chunks += ScratchChunksOf(topo, id);
+		}
+		return chunks * chunk_elts;
+	}
+
+	void CollectiveTester::SetupV(AlgoTopology& topo, size_t chunk_elts){
+		const CollectiveLayout& layout = *topo.GetLayout();
+		const std::map<int, size_t> starts = InputStarts(layout);
+		for (int a = 0; a < m_n_apps; ++a){
+			Ptr<CollectivesApplication> app = DynamicCast<CollectivesApplication>(m_apps.Get(a));
+			// By node, not by app index: a participant with nothing to exchange has no app.
+			const int id = (int) app->GetNode()->GetId();
+			auto it = layout.gpus.find(id);
+			const CollectiveLayout::Gpu gpu = it == layout.gpus.end() ? CollectiveLayout::Gpu{} : it->second;
+			auto alloc = [&](size_t chunks, DataBuffer* buf){
+				app->AllocBuffer(chunks * chunk_elts, buf);
+				if (chunks) memset(buf->dataBuffer, 0, chunks * chunk_elts * sizeof(int32_t));
+			};
+			alloc(gpu.inputChunks, app->GetSrcBuffer());
+			alloc(gpu.outputChunks, app->GetDstBuffer());
+			alloc(ScratchChunksOf(topo, id), app->GetScratchBuffer());
+
+			int32_t* in = (int32_t*) app->GetSrcBuffer()->dataBuffer;
+			int32_t* out = (int32_t*) app->GetDstBuffer()->dataBuffer;
+			const size_t inputElts = gpu.inputChunks * chunk_elts;
+			for (size_t k = 0; k < inputElts; ++k) in[k] = ValueV(starts.at(id) * chunk_elts + k);
+			// What a GPU sends itself: a <copy> in the XML, which the simulator does not run.
+			for (const CollectiveLayout::Block& b : gpu.blocks)
+				if (b.src == id)
+					memcpy(out + b.dstOff * chunk_elts, in + b.srcOff * chunk_elts, b.chunks * chunk_elts * sizeof(int32_t));
+			DumpIfVerbose(app, app->GetSrcBuffer());
+		}
+	}
+
+	CollectiveTestResult CollectiveTester::VerifyV(AlgoTopology& topo, size_t chunk_elts){
+		const CollectiveLayout& layout = *topo.GetLayout();
+		const std::map<int, size_t> starts = InputStarts(layout);
+		bool correct = true, keepScanning = true;
+		m_mismatchesLogged = 0;
+		for (int a = 0; a < m_n_apps && keepScanning; ++a){
+			Ptr<CollectivesApplication> app = DynamicCast<CollectivesApplication>(m_apps.Get(a));
+			const int id = (int) app->GetNode()->GetId();
+			auto it = layout.gpus.find(id);
+			if (it == layout.gpus.end()) continue;   // a relay has no output
+			const int32_t* out = (const int32_t*) app->GetDstBuffer()->dataBuffer;
+			for (const CollectiveLayout::Block& b : it->second.blocks){
+				const size_t at = b.dstOff * chunk_elts;
+				const size_t from = (starts.at(b.src) + b.srcOff) * chunk_elts;
+				const size_t n = b.chunks * chunk_elts;
+				for (size_t k = 0; k < n && keepScanning; ++k){
+					if (out[at + k] == ValueV(from + k)) continue;
+					correct = false;
+					keepScanning = NoteMismatch(id, at + k, ValueV(from + k), out[at + k]);
+				}
+				if (!keepScanning) break;
+			}
+			DumpIfVerbose(app, app->GetDstBuffer());
+		}
+		m_log << topo.GetCollName() << (correct ? " result verified." : " incorrect.") << std::endl;
+		return correct ? CollectiveTestResult::TEST_OK : CollectiveTestResult::TEST_FAILED;
 	}
 
 	// Reductions: rank r's input element e of chunk c holds ReduceValue(r, c * n_per_chunk + e).
