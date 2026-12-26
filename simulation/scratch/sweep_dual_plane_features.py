@@ -92,7 +92,7 @@ never share a results.csv; the reference values add nothing, so older directorie
 names. Results are re-read on startup, so an interrupted sweep resumes where it stopped; --force re-runs anyway. Tables are
 (re)printed from that file at the end, and also written to tables.md.
 """
-import argparse, collections, csv, math, os, re, subprocess, sys, time
+import argparse, collections, csv, json, math, os, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NS3_DIR = os.path.dirname(HERE)                    # simulation/
@@ -326,8 +326,20 @@ SCENARIOS = collections.OrderedDict([
     ("3A", dict(program="mini_2gpu_2nic", participants=6,
                 note="{g0,g2,g3,g4,g5,g6}: 3x3 = 9 flows per direction, per-GPU NICs")),
 ])
+PARTIAL_SCENARIOS = list(SCENARIOS)
 
-GROUPS = {"mini": MINI_PROGRAMS, "partial": list(SCENARIOS)}
+# Heterogeneous case 1 (hetero_case1.cc): --scenario picks one of its nine networks instead, and
+# every GPU takes part. import_teccl_hetero.py brings the schedules in.
+HETERO_SCENARIOS = [f"{case}_{net}" for case in "abc" for net in ("n1", "n2", "n2t")]
+SCENARIOS.update((t, dict(program="hetero_case1", participants=32, note="heterogeneous case 1"))
+                 for t in HETERO_SCENARIOS)
+
+GROUPS = {"mini": MINI_PROGRAMS, "partial": PARTIAL_SCENARIOS, "hetero": HETERO_SCENARIOS}
+
+# Collectives whose ranks have different sizes. Their size per GPU pair is the mean over all pairs,
+# so that they line up with the equal-size collective of the same total, and it is set through
+# --sizeScale: the sizes themselves come from the schedule's .layout.json.
+V_COLLS = ("allgatherv", "alltoallv")
 
 # Per-program overrides for the two numbers the sweep cannot read out of the source: a host's
 # total fabric egress (which only sizes the --nicBwInterval sampling period) and the per-NIC
@@ -347,6 +359,8 @@ PROGRAM_DEFAULTS = {
     "testbed_3node": dict(host_tx_gbps=65.0, nic_line_gbps=65.0),
     # One 400Gbps NIC per GPU into its rack switch, not dual-plane's 2 x 400Gbps.
     "pod_tapered_256gpu": dict(host_tx_gbps=400.0, nic_line_gbps=400.0),
+    # One NIC per GPU: 400Gbps throughout in case a, 400 and 800 in b, 200 and 400 in c.
+    "hetero_case1": dict(host_tx_gbps=400.0, nic_line_gbps=400.0),
 }
 
 
@@ -438,7 +452,28 @@ class Program:
         AllGather, N x C for AllToAll). Until 2026-12-15 AllGather was given pair_ranks x too,
         i.e. 256x the traffic its size label said.
         """
-        return pair_bytes * (1 if coll == "allgather" else self.pair_ranks)
+        return pair_bytes * (1 if coll in ("allgather", "allgatherv") else self.pair_ranks)
+
+    def size_flag(self, pair_bytes, coll, sched):
+        """The flag that gives a run this size per GPU pair."""
+        if coll not in V_COLLS:
+            return f"--inputBytes={self.input_bytes(pair_bytes, coll)}"
+        if "sizeScale" not in self.flags:
+            # filter() would drop the flag, and every point would run at the solved size.
+            raise SystemExit(f"{self.name} declares no --sizeScale, so it cannot run an {coll}.")
+        return f"--sizeScale={pair_bytes / self.solved_pair_bytes(sched, coll)!r}"
+
+    def solved_pair_bytes(self, sched, coll):
+        """Mean requested bytes per GPU pair of a variable-size schedule, as solved."""
+        path = os.path.join(SCRATCH_DIR, "xml_input", self.sched_xml(sched, coll) + ".layout.json")
+        if not os.path.isfile(path):
+            raise SystemExit(f"no {path}: every {coll} schedule needs its layout file. Name the schedule "
+                             "with --sched if it has a variant suffix (hetero_case1's do: copy, nocopy).")
+        with open(path) as f:
+            ranks = json.load(f)["per_rank"]
+        if coll == "allgatherv":
+            return sum(r["bytes"] for r in ranks) / len(ranks)
+        return sum(sum(r["send_bytes"]) for r in ranks) / len(ranks) ** 2
 
     def sched_xml(self, sched, coll):
         """Filename mini_harness.h will derive for a schedule variant of this run.
@@ -450,7 +485,8 @@ class Program:
         """
         if not self.stem:
             return "<no schedule stem found in the source>"
-        suffix = ({"allgather": "ag", "reduce_scatter": "rs"}.get(coll, "a2a")
+        suffix = ({"allgather": "ag", "reduce_scatter": "rs", "allgatherv": "agv",
+                   "alltoallv": "a2av"}.get(coll, "a2a")
                   if self.coll_abbreviated else coll)
         stem = self.stem + (f"_{self.scenario}" if self.scenario else "")
         return f"{stem}_{suffix}" + (f"_{sched}" if sched else "") + ".xml"
@@ -612,7 +648,7 @@ def run_one(pair_bytes, name, flags, args, prog, no_build):
         qlen_rows = 1          # no knob to turn them off; the rows are written regardless
 
     argv = [prog.target,
-            f"--inputBytes={input_bytes}", f"--label={label}", f"--coll={args.coll}",
+            prog.size_flag(pair_bytes, args.coll, flags.get("sched")), f"--label={label}", f"--coll={args.coll}",
             f"--rate={flags['rate']}", f"--netDeps={flags['netDeps']}",
             f"--flowId={flags['flowId']}", f"--nicSel={flags['nicSel']}",
             # Only scratches that know the knob get it; the others have no remote-gate support
@@ -913,6 +949,7 @@ def tables(done, sweep_sizes, out, line_gbps):
 # ---- main --------------------------------------------------------------------------------
 
 def main():
+    global PROTO_CHUNK_BYTES    # --proto-chunk-bytes
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("program", nargs="+",
@@ -928,7 +965,11 @@ def main():
     ap.add_argument("--step", type=float, default=STEP, metavar="X",
                     help=f"multiplicative gap between consecutive sizes (default {STEP}); "
                          "2 doubles the number of points, 8 quarters it")
-    ap.add_argument("--coll", default="alltoall", choices=["alltoall", "allgather", "reduce_scatter"])
+    ap.add_argument("--coll", default="alltoall", choices=["alltoall", "allgather", "reduce_scatter", *V_COLLS],
+                    help="allgatherv and alltoallv: sizes are the mean over GPU pairs")
+    ap.add_argument("--proto-chunk-bytes", type=parse_size, metavar="SIZE",
+                    help=f"the programs' --protoChunkBytes (default {fmt_size(PROTO_CHUNK_BYTES)}); a larger "
+                         "chunk runs the schedule several times over. 0 never does")
     ap.add_argument("--l2ack", type=int, metavar="0|1",
                     help="ack mode: 0 is no-ack, nonzero turns acks on (default: the scratch's "
                          "own). Results land in a separate directory per mode, since it changes "
@@ -1027,6 +1068,9 @@ def main():
     # A step of 1 or less never advances past --start, so the size loop would not terminate.
     if args.step <= 1:
         raise SystemExit("--step must be greater than 1")
+
+    if args.proto_chunk_bytes is not None:
+        PROTO_CHUNK_BYTES = args.proto_chunk_bytes
 
     specs = []
     for spec in args.program:
@@ -1172,7 +1216,10 @@ def sweep_one(prog, args):
         print("build: " + ("assumed current (--skip-build), every run is --no-build"
                            if built else "on the first run only, then --no-build") + "\n")
         for s in sweep:
-            print(f"{fmt_size(s)}/pair -> --inputBytes={prog.input_bytes(s, args.coll)}")
+            if args.coll in V_COLLS:
+                print(f"{fmt_size(s)}/pair on average")
+            else:
+                print(f"{fmt_size(s)}/pair -> --inputBytes={prog.input_bytes(s, args.coll)}")
             for name, flags in selected.items():
                 sched = flags.get("sched")
                 if flags.get("transport") and "transport" not in prog.flags:

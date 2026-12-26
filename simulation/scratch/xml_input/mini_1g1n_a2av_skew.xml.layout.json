@@ -1,0 +1,184 @@
+{
+ "collective": "alltoallv",
+ "kind": "alltoall",
+ "ranks": [
+  0,
+  1,
+  2,
+  3
+ ],
+ "xml_ranks": [
+  0,
+  1,
+  2,
+  3
+ ],
+ "unit_bytes": 1000000,
+ "refinement": 1,
+ "subdivision": 1,
+ "chunk_bytes": 1000000.0,
+ "rounding": "ceil",
+ "padding_bytes": 6000,
+ "per_rank": [
+  {
+   "node": 0,
+   "rank": 0,
+   "send_chunks": [
+    1,
+    3,
+    0,
+    1
+   ],
+   "send_displs": [
+    0,
+    1,
+    4,
+    4
+   ],
+   "recv_chunks": [
+    1,
+    2,
+    0,
+    1
+   ],
+   "recv_displs": [
+    0,
+    1,
+    3,
+    3
+   ],
+   "send_bytes": [
+    999000,
+    2999000,
+    0,
+    999000
+   ],
+   "recv_bytes": [
+    999000,
+    1999000,
+    0,
+    999000
+   ]
+  },
+  {
+   "node": 1,
+   "rank": 1,
+   "send_chunks": [
+    2,
+    1,
+    0,
+    2
+   ],
+   "send_displs": [
+    0,
+    2,
+    3,
+    3
+   ],
+   "recv_chunks": [
+    3,
+    1,
+    0,
+    2
+   ],
+   "recv_displs": [
+    0,
+    3,
+    4,
+    4
+   ],
+   "send_bytes": [
+    1999000,
+    999000,
+    0,
+    1999000
+   ],
+   "recv_bytes": [
+    2999000,
+    999000,
+    0,
+    1999000
+   ]
+  },
+  {
+   "node": 2,
+   "rank": 2,
+   "send_chunks": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "send_displs": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "recv_chunks": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "recv_displs": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "send_bytes": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "recv_bytes": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "node": 3,
+   "rank": 3,
+   "send_chunks": [
+    1,
+    2,
+    0,
+    1
+   ],
+   "send_displs": [
+    0,
+    1,
+    3,
+    3
+   ],
+   "recv_chunks": [
+    1,
+    2,
+    0,
+    1
+   ],
+   "recv_displs": [
+    0,
+    1,
+    3,
+    3
+   ],
+   "send_bytes": [
+    999000,
+    1999000,
+    0,
+    999000
+   ],
+   "recv_bytes": [
+    999000,
+    1999000,
+    0,
+    999000
+   ]
+  }
+ ]
+}

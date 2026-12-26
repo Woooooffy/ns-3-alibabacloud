@@ -1,0 +1,45 @@
+{
+ "collective": "allgatherv",
+ "kind": "allgather",
+ "ranks": [
+  0,
+  2,
+  3
+ ],
+ "xml_ranks": [
+  0,
+  2,
+  3
+ ],
+ "unit_bytes": 99999,
+ "refinement": 1,
+ "subdivision": 1,
+ "chunk_bytes": 99999.0,
+ "rounding": "ceil",
+ "padding_bytes": 3000,
+ "per_rank": [
+  {
+   "node": 0,
+   "rank": 0,
+   "chunks": 2,
+   "bytes": 198998
+  },
+  {
+   "node": 2,
+   "rank": 2,
+   "chunks": 1,
+   "bytes": 98999
+  },
+  {
+   "node": 3,
+   "rank": 3,
+   "chunks": 3,
+   "bytes": 298997
+  }
+ ],
+ "displs": [
+  0,
+  2,
+  3
+ ]
+}

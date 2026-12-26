@@ -1,0 +1,40 @@
+<algo name="taccl" nchannels="1" nchunksperloop="4" proto="Simple" maxBytes="9223372036854775807" minBytes="0" coll="alltoallv" inplace="0" outofplace="1" redop="nop" ngpus="4" chunkbytes="1000000">
+  <gpu id="0" i_chunks="3" o_chunks="0" s_chunks="0">
+    <tb id="0" send="2" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0" mscclflowid="1" rate="50.0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="1" dstbuf="o" dstoff="1" cnt="1" depid="-1" deps="-1" netdepid="1" netdeps="0" hasdep="0" mscclflowid="1" rate="50.0"/>
+    </tb>
+    <tb id="1" send="3" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="2" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" netdepid="0" netdeps="0" hasdep="0" mscclflowid="3" rate="50.0"/>
+    </tb>
+  </gpu>
+  <gpu id="1" i_chunks="4" o_chunks="0" s_chunks="0">
+    <tb id="0" send="2" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="0" dstbuf="o" dstoff="2" cnt="1" depid="-1" deps="-1" hasdep="0" mscclflowid="2" rate="50.0"/>
+    </tb>
+    <tb id="1" send="3" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="1" dstbuf="o" dstoff="1" cnt="1" depid="-1" deps="-1" netdepid="0" netdeps="0" hasdep="0" mscclflowid="4" rate="50.0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="2" dstbuf="o" dstoff="2" cnt="1" depid="-1" deps="-1" hasdep="0" mscclflowid="4" rate="50.0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="3" dstbuf="o" dstoff="3" cnt="1" depid="-1" deps="-1" hasdep="0" mscclflowid="4" rate="50.0"/>
+    </tb>
+  </gpu>
+  <gpu id="2" i_chunks="0" o_chunks="3" s_chunks="0">
+    <tb id="0" send="-1" recv="0" chan="0">
+      <step s="0" type="r" srcbuf="i" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0" mscclflowid="1" rate="50.0"/>
+      <step s="1" type="r" srcbuf="i" srcoff="1" dstbuf="o" dstoff="1" cnt="1" depid="-1" deps="-1" hasdep="0" mscclflowid="1" rate="50.0"/>
+    </tb>
+    <tb id="1" send="-1" recv="1" chan="0">
+      <step s="0" type="r" srcbuf="i" srcoff="0" dstbuf="o" dstoff="2" cnt="1" depid="-1" deps="-1" hasdep="0" mscclflowid="2" rate="50.0"/>
+    </tb>
+  </gpu>
+  <gpu id="3" i_chunks="0" o_chunks="4" s_chunks="0">
+    <tb id="0" send="-1" recv="0" chan="0">
+      <step s="0" type="r" srcbuf="i" srcoff="2" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0" mscclflowid="3" rate="50.0"/>
+    </tb>
+    <tb id="1" send="-1" recv="1" chan="0">
+      <step s="0" type="r" srcbuf="i" srcoff="1" dstbuf="o" dstoff="1" cnt="1" depid="-1" deps="-1" hasdep="0" mscclflowid="4" rate="50.0"/>
+      <step s="1" type="r" srcbuf="i" srcoff="2" dstbuf="o" dstoff="2" cnt="1" depid="-1" deps="-1" hasdep="0" mscclflowid="4" rate="50.0"/>
+      <step s="2" type="r" srcbuf="i" srcoff="3" dstbuf="o" dstoff="3" cnt="1" depid="-1" deps="-1" hasdep="0" mscclflowid="4" rate="50.0"/>
+    </tb>
+  </gpu>
+</algo>
