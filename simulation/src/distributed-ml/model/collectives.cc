@@ -642,6 +642,7 @@ namespace ns3 {
 			// (there is no in-band marker), and it needs to know to size the payload correctly.
 			// Stamping it here rather than recomputing it there makes disagreement impossible.
 			rxQp->m_expectFlowIdHdr = qp->m_emitFlowIdHdr;
+			if (!LeavesHost(m_app, peer, m_app->GetRdmaDriver()->m_rdma->GetNicIdxOfQp(qp))) m_nvlinkPeers.insert(peer);
 			Ptr<FabricConnection> conn = Create<RdmaConnection>(m_app->GetRdmaDriver(), qp);
 			if (m_app->GetSendCredits() > 0){
 				conn->EnableCredits(m_app->GetSendCredits());
@@ -951,28 +952,28 @@ namespace ns3 {
 	// The per-message send overhead (SendOverhead attribute, or the per-peer table that replaces
 	// it; CollectivesApplication::GetSendOverhead(peer)) is charged here, the one place every
 	// RDMA message passes: the message reaches its qp that long after the send was posted. The
-	// send step still completes on posting (SendRdma), so a threadblock posts its next send at
-	// once and messages posted together wait out the overhead concurrently, as the hardware's
+	// network send step still completes on posting (SendRdma), so a threadblock posts its next send
+	// at once and messages posted together wait out the overhead concurrently, as the hardware's
 	// staging and proxy work does; nothing but data messages pays it, ACKs included. Messages
 	// posted in order reach a qp in order: same delay, and same-time events run FIFO.
-	void MscclChannel::PushLaneMessage(Ptr<FabricConnection> conn, uint32_t bytes, uint8_t* srcDataPtr, uint32_t mscclFlowId, DataRate paceRate, int16_t bid, int16_t sid, uint32_t iter, int16_t sendpeer, uint32_t nElems, uint32_t creditCost, bool deferWake){
+	void MscclChannel::PushLaneMessage(Ptr<FabricConnection> conn, uint32_t bytes, uint8_t* srcDataPtr, uint32_t mscclFlowId, DataRate paceRate, int16_t bid, int16_t sid, uint32_t iter, uint16_t part, int16_t sendpeer, uint32_t nElems, uint32_t creditCost, bool deferWake){
 		const Time overhead = m_app->GetSendOverhead(sendpeer);
 		if (overhead.IsStrictlyPositive()){
 			// A later event, so the wake-up no longer runs inside RdmaHw's receive callback and
 			// needs no deferral of its own.
 			Simulator::Schedule(overhead, &MscclChannel::PushDeferredLaneMessage, this,
-				DeferredLanePush{conn, bytes, srcDataPtr, mscclFlowId, paceRate, bid, sid, iter, sendpeer, nElems, creditCost});
+				DeferredLanePush{conn, bytes, srcDataPtr, mscclFlowId, paceRate, bid, sid, iter, part, sendpeer, nElems, creditCost});
 			return;
 		}
-		PushLaneMessageNow(conn, bytes, srcDataPtr, mscclFlowId, paceRate, bid, sid, iter, sendpeer, nElems, creditCost, deferWake);
+		PushLaneMessageNow(conn, bytes, srcDataPtr, mscclFlowId, paceRate, bid, sid, iter, part, sendpeer, nElems, creditCost, deferWake);
 	}
 
 	void MscclChannel::PushDeferredLaneMessage(DeferredLanePush m){
 		PushLaneMessageNow(m.conn, m.bytes, m.srcDataPtr, m.mscclFlowId, m.paceRate, m.bid, m.sid, m.iter,
-			m.sendpeer, m.nElems, m.creditCost, /* deferWake */ false);
+			m.part, m.sendpeer, m.nElems, m.creditCost, /* deferWake */ false);
 	}
 
-	void MscclChannel::PushLaneMessageNow(Ptr<FabricConnection> conn, uint32_t bytes, uint8_t* srcDataPtr, uint32_t mscclFlowId, DataRate paceRate, int16_t bid, int16_t sid, uint32_t iter, int16_t sendpeer, uint32_t nElems, uint32_t creditCost, bool deferWake){
+	void MscclChannel::PushLaneMessageNow(Ptr<FabricConnection> conn, uint32_t bytes, uint8_t* srcDataPtr, uint32_t mscclFlowId, DataRate paceRate, int16_t bid, int16_t sid, uint32_t iter, uint16_t part, int16_t sendpeer, uint32_t nElems, uint32_t creditCost, bool deferWake){
 		FabricMessage msg;
 		msg.bytes = bytes;
 		msg.data = srcDataPtr;
@@ -981,6 +982,9 @@ namespace ns3 {
 		// context onto a member-function Callback one argument at a time instead.
 		msg.onSent = MakeCallback(&MscclChannel::OnRdmaSendComplete, this)
 			.Bind(bid).Bind(sid).Bind(iter).Bind(sendpeer).Bind(nElems);
+		if (m_nvlinkPeers.count(sendpeer)){
+			msg.onWire = MakeCallback(&MscclChannel::NoteNvlinkSent, this).Bind(bid).Bind(sid).Bind(part);
+		}
 		msg.credits = creditCost;
 		msg.flowId = mscclFlowId;
 		msg.rate = paceRate;
@@ -1026,13 +1030,15 @@ namespace ns3 {
 			if (sz > 0) ++activeLanes;
 		}
 		m_sendLanesLeft[std::make_tuple(bid, sid, iter)] += activeLanes;
+		const bool endsOnWire = activeLanes > 0 && m_nvlinkPeers.count(sendpeer) > 0;
+		if (endsOnWire) m_nvlinkLeft[std::make_tuple(bid, sid, part)] = activeLanes;
 
 		for (uint8_t lane = 0; lane < nLanes; ++lane){
 			uint32_t laneOff = 0, laneBytes = 0;
 			LaneSlice(totalBytes, nLanes, lane, laneOff, laneBytes);
 			if (laneBytes == 0) continue;
 			PushLaneMessage(lanes[lane], laneBytes, srcDataPtr ? srcDataPtr + laneOff : nullptr,
-				mscclFlowId, paceRate, bid, sid, iter, sendpeer, nElems, /* creditCost */ 1);
+				mscclFlowId, paceRate, bid, sid, iter, part, sendpeer, nElems, /* creditCost */ 1);
 		}
 
 		NS_LOG_INFO("Node " << m_app->GetNode()->GetId() << " chan " << (int)m_id << ": RDMA send to "
@@ -1040,12 +1046,33 @@ namespace ns3 {
 			<< " bid=" << (int)bid << " sid=" << sid << " iter=" << iter << " part=" << part
 			<< " rateGBps=" << rateGBps << " at t=" << Simulator::Now().GetNanoSeconds());
 
-		// The send step completes as soon as the message is handed to the RDMA engine, not
-		// when the data physically finishes transmitting: from the host algorithm's view its
-		// job (posting the send) is done here. OnRdmaSendComplete still fires later; it does
-		// not drive step completion, but it is where this step's network gate (if any) opens
-		// -- that is the whole point of gates, since a *send* step's completion here says
-		// nothing about the wire (see mscclTransfer::netGate/netWait).
+		// When the send step completes follows the kernel's send (msccl-executor-nccl,
+		// prims_simple.h: genericOp, then postPeer), which returns once its threads have stored
+		// the data in the connection's buffer. It waits neither for the receiver nor for an ack.
+		//
+		// To a peer over the network that buffer is local, and a proxy sends it later. So the step
+		// completes as soon as the message is handed to the RDMA engine and says nothing about the
+		// wire. OnRdmaSendComplete fires later; it does not drive step completion, but it is where
+		// this step's network gate (if any) opens -- that is the whole point of gates (see
+		// mscclTransfer::netGate/netWait).
+		//
+		// To a peer on this host the buffer is the peer's own memory: the stores cross the NVLink
+		// themselves, and the threadblock is busy until the last one is issued. So the step
+		// completes when the last byte has left this GPU (NoteNvlinkSent), and a depid on it orders
+		// the link. The kernel's fence before it posts may also hold it until the bytes have
+		// arrived; NVIDIA does not document that, so the flight time is not charged.
+		if (endsOnWire) return;
+		Simulator::ScheduleNow(&CollectivesApplication::StepCompletionCallback, m_app, bid, sid);
+	}
+
+	void MscclChannel::NoteNvlinkSent(int16_t bid, int16_t sid, uint16_t part){
+		auto it = m_nvlinkLeft.find(std::make_tuple(bid, sid, part));
+		if (it == m_nvlinkLeft.end()){
+			NS_FATAL_ERROR("BUG: node " << m_app->GetNode()->GetId() << " chan " << (int)m_id << " TB " << bid
+				<< " step " << sid << " part " << part << ": an NVLink send ended that no step is waiting for.");
+		}
+		if (--(it->second) > 0) return;
+		m_nvlinkLeft.erase(it);
 		Simulator::ScheduleNow(&CollectivesApplication::StepCompletionCallback, m_app, bid, sid);
 	}
 
@@ -1170,6 +1197,12 @@ namespace ns3 {
 		// without this the step's netFlag and gate would fire before a byte had left. Dropped by
 		// NoteFusedProgress once the last slice is on the send qps.
 		m_sendLanesLeft[std::make_tuple(bid, sid, iter)] += 1;
+		// Over NVLink the op lasts until its forwarded bytes have left as well (see SendRdma), so its
+		// send side is one more part of the step, with a sentinel until the last slice is forwarded.
+		if (m_nvlinkPeers.count(sendpeer)){
+			m_app->AddStepPart(bid, sid);
+			m_nvlinkLeft[key] = 1;
+		}
 
 		NS_LOG_INFO("Node " << m_app->GetNode()->GetId() << " chan " << (int)m_id << ": rcs posted bid=" << (int)bid
 			<< " sid=" << sid << " part=" << part << " iter=" << iter << " " << recvpeer << " -> " << sendpeer
@@ -1217,6 +1250,8 @@ namespace ns3 {
 			: st.fwdBase ? st.fwdBase : (uint8_t*) m_app->GetBufferPtr(st.dstBuf, st.dstOffset, st.gridByteOff);
 		const auto sendKey = std::make_tuple(bid, sid, st.iter);
 
+		const bool overNvlink = m_nvlinkPeers.count(st.sendPeer) > 0;
+
 		bool allForwarded = true;
 		for (uint8_t j = 0; j < nSend; ++j){
 			uint32_t sOff = 0, sSz = 0;
@@ -1232,9 +1267,10 @@ namespace ns3 {
 				if (!landed(sliceStart, st.sliceEnds[k])) break;
 				const uint32_t pieceEnd = std::min(st.sliceEnds[k], sEnd);
 				m_sendLanesLeft[sendKey] += 1; // retired by OnRdmaSendComplete when it drains
+				if (overNvlink) m_nvlinkLeft[it->first] += 1; // retired by NoteNvlinkSent
 				// The op's first piece on this lane takes the op's credit; its later slices share it.
 				PushLaneMessage((*st.lanes)[j], pieceEnd - pos, base ? base + pos : nullptr,
-					st.mscclFlowId, paceRate, bid, sid, st.iter, st.sendPeer, st.nElems,
+					st.mscclFlowId, paceRate, bid, sid, st.iter, part, st.sendPeer, st.nElems,
 					/* creditCost */ pos == sOff ? 1 : 0, /* deferWake */ true);
 				NS_LOG_INFO("Node " << m_app->GetNode()->GetId() << " chan " << (int)m_id << ": rcs forward to "
 					<< st.sendPeer << " bid=" << (int)bid << " sid=" << sid << " part=" << part << " iter=" << st.iter
@@ -1247,7 +1283,8 @@ namespace ns3 {
 		if (!allForwarded) return;
 		const uint32_t iter = st.iter;
 		m_fusedFwd.erase(it);
-		NoteSendLaneComplete(bid, sid, iter); // this sub-transfer's sentinel (see RecvCpSend)
+		NoteSendLaneComplete(bid, sid, iter); // this sub-transfer's sentinels (see PostFused)
+		if (overNvlink) NoteNvlinkSent(bid, sid, part);
 	}
 
 	void MscclChannel::RecvRedCp(int16_t bid, int16_t sid, int16_t recvpeer, uint32_t nElems, uint16_t dstbuf, int16_t dstoff, uint32_t gridByteOff, uint16_t part, uint16_t srcbuf, int16_t srcoff){
@@ -1286,6 +1323,10 @@ namespace ns3 {
 			NS_FATAL_ERROR("BUG: has " << m_fusedFwd.size() << " rcs sub-transfer(s) still forwarding on node "
 				<< m_app->GetNode()->GetId() << " channel " << (int)m_id << " at application close (first: TB "
 				<< std::get<0>(k) << " step " << std::get<1>(k) << " part " << std::get<2>(k) << ").");
+		}
+		if (!m_nvlinkLeft.empty()){
+			NS_FATAL_ERROR("BUG: has " << m_nvlinkLeft.size() << " NVLink sub-transfer(s) not fully sent on node "
+				<< m_app->GetNode()->GetId() << " channel " << (int)m_id << " at application close.");
 		}
 		for (uint8_t* b : m_fusedRedBufs) free(b);
 		m_fusedRedBufs.clear();
@@ -1372,7 +1413,8 @@ namespace ns3 {
 					"Per-message send overhead: how long after a send is posted its message reaches "
 					"the NIC's queue pair, for every RDMA message (each lane of each sub-transfer, and "
 					"each rcs forward). A latency, not an occupancy: messages posted together wait it "
-					"concurrently, the send step still completes on posting, and ACKs never pay it. "
+					"concurrently, a network send step still completes on posting (an NVLink one when "
+					"its last byte has left the GPU), and ACKs never pay it. "
 					"Use it for a host-staged fabric (GPUDirect off) instead of a GPU-host link delay, "
 					"which every packet and every ACK would pay. 0 (the default) changes nothing.",
 					TimeValue(Seconds(0)),
@@ -1388,7 +1430,8 @@ namespace ns3 {
 					"credit is a 64-byte message on a qp of the receiver's own back to the sender, "
 					"posted CreditPostDelay after the recv completes, as NCCL's clear-to-send "
 					"(CreditHighPrio sets its class); the gate is at the sender's qp, after the SendOverhead, "
-					"and the send step still completes on posting. A multicast tree with aggregated "
+					"and a network send step still completes on posting (an NVLink one once its bytes, "
+					"which wait for the credit, have left the GPU). A multicast tree with aggregated "
 					"acks starts an op once its slowest receiver has returned the credit; a UD tree "
 					"is not gated. Direct link: the credit reaches the sender P2pCreditDelay after the "
 					"recv completes, and the op's fragments, so its send step, wait for it. 0 turns "
@@ -2077,6 +2120,10 @@ namespace ns3 {
 			<< " DISPATCHING RunStep t=" << Simulator::Now().GetNanoSeconds());
 		Simulator::ScheduleNow(&CollectivesApplication::RunStep, this, bid, sid);
 		m_TBStates[bid].busy = true; // set flag to prevent multiple schedulings
+	}
+
+	void CollectivesApplication::AddStepPart(int16_t bid, int16_t sid){
+		m_stepPartsLeft.emplace(std::make_pair(bid, sid), 1).first->second += 1;
 	}
 
 	void CollectivesApplication::StepCompletionCallback(int16_t bid, int16_t sid){

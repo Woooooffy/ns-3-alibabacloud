@@ -15,6 +15,7 @@
 #include "uet-transport.h"
 
 #include <map>
+#include <set>
 #include <vector>
 #include <utility>
 #include <unordered_set>
@@ -180,6 +181,7 @@ namespace ns3 {
 		int16_t bid;
 		int16_t sid;
 		uint32_t iter;
+		uint16_t part;
 		int16_t sendpeer;
 		uint32_t nElems;
 		uint32_t creditCost;
@@ -314,6 +316,9 @@ namespace ns3 {
 			// because a send step completes immediately and the threadblock may have advanced
 			// well past it by the time the bytes actually drain.
 			void OnRdmaSendComplete(int16_t bid, int16_t sid, uint32_t iter, int16_t sendpeer, uint32_t nElems);
+			// One message of NVLink sub-transfer (bid, sid, part) has left this GPU, or an op's
+			// issuing sentinel is dropped; the last one completes the sub-transfer (m_nvlinkLeft).
+			void NoteNvlinkSent(int16_t bid, int16_t sid, uint16_t part);
 
 			void Close();
 		private:
@@ -359,8 +364,8 @@ namespace ns3 {
 			// once.
 			// creditCost is how many of the connection's SendCredits the message takes: 1 for the
 			// first message of an op on its lane, 0 for an rcs op's later slices (see SendCredits).
-			void PushLaneMessage(Ptr<FabricConnection> conn, uint32_t bytes, uint8_t* srcDataPtr, uint32_t mscclFlowId, DataRate paceRate, int16_t bid, int16_t sid, uint32_t iter, int16_t sendpeer, uint32_t nElems, uint32_t creditCost, bool deferWake = false);
-			void PushLaneMessageNow(Ptr<FabricConnection> conn, uint32_t bytes, uint8_t* srcDataPtr, uint32_t mscclFlowId, DataRate paceRate, int16_t bid, int16_t sid, uint32_t iter, int16_t sendpeer, uint32_t nElems, uint32_t creditCost, bool deferWake);
+			void PushLaneMessage(Ptr<FabricConnection> conn, uint32_t bytes, uint8_t* srcDataPtr, uint32_t mscclFlowId, DataRate paceRate, int16_t bid, int16_t sid, uint32_t iter, uint16_t part, int16_t sendpeer, uint32_t nElems, uint32_t creditCost, bool deferWake = false);
+			void PushLaneMessageNow(Ptr<FabricConnection> conn, uint32_t bytes, uint8_t* srcDataPtr, uint32_t mscclFlowId, DataRate paceRate, int16_t bid, int16_t sid, uint32_t iter, uint16_t part, int16_t sendpeer, uint32_t nElems, uint32_t creditCost, bool deferWake);
 			// SendCredits, receiving side: this channel has consumed one op's slice on `lane` from
 			// `peer`. Over RDMA it posts a credit on its connection back to `peer` CreditPostDelay
 			// later (PostCredit); over a direct link, `peer`'s channel gets the credit
@@ -411,6 +416,14 @@ namespace ns3 {
 			// per lane, in lane order: index i is pinned to the i'th NIC that reaches the peer,
 			// mirroring how a merged multi-port device stripes its qps over its ports.
 			std::map<int16_t, std::vector<Ptr<FabricConnection>>> m_connByPeer;
+			// The peers of m_connByPeer reached without leaving the host: NVLink through an
+			// NVSwitch, or PCIe through a root complex, the peers NCCL's P2P transport serves. A
+			// send step to one ends when its last byte has left this GPU, not on posting: see
+			// SendRdma. (A direct GPU-GPU link takes the socket path, which already does this.)
+			std::set<int16_t> m_nvlinkPeers;
+			// Per sub-transfer (bid, sid, part) to such a peer, messages that have not left yet.
+			// Needs no iteration in the key: the step, so its threadblock, waits for it.
+			std::map<std::tuple<int16_t, int16_t, uint16_t>, uint16_t> m_nvlinkLeft;
 			// Switch-multicast connections, keyed by receiver set (ascending, as in
 			// mscclThreadBlock::sendPeers). Always one lane: a tree leaves by one NIC.
 			std::map<std::vector<int16_t>, std::vector<Ptr<FabricConnection>>> m_connByGroup;
@@ -462,8 +475,8 @@ namespace ns3 {
 			// (m_recvLanesLeft's third key element is the sub-transfer index, since a split step
 			// posts one recv per part and each needs its own countdown.)
 			//
-			// m_sendLanesLeft is not, hence the iteration in its key. A send step completes the
-			// moment the message is posted, so a threadblock can wrap around and re-post the same
+			// m_sendLanesLeft is not, hence the iteration in its key. A network send step completes
+			// the moment the message is posted, and an NVLink one before its acks are in, so a threadblock can wrap around and re-post the same
 			// (bid, sid) for the next iteration while the previous iteration's lanes are still
 			// draining. Sharing one counter between them makes the second seed overwrite the
 			// first, and the surplus completions then find no entry and each fire a step
@@ -506,6 +519,8 @@ namespace ns3 {
 			DataType::Type GetDataType();
 		  TypeId GetSocketTypeId();
 			void StepCompletionCallback(int16_t bid, int16_t sid);
+			// One more completion for step (bid, sid), now being issued, to wait for (m_stepPartsLeft).
+			void AddStepPart(int16_t bid, int16_t sid);
 			// Opens the network gate declared by transfer (bid, sid), if it declares one. Called
 			// from MscclChannel::OnRdmaSendComplete, i.e. when that step's RDMA message actually
 			// completes on the qp -- the CQE a proxy thread could really reap. No-op for a step
@@ -690,7 +705,7 @@ namespace ns3 {
 			// Not modeled yet: send-side flow control. On real hardware a producer threadblock
 			// cannot run arbitrarily far ahead of its consumer, because the NCCL transport's
 			// ring buffer only holds NCCL_STEPS outstanding steps and the prims send blocks for
-			// a credit once it is full. Here a send step completes the instant the message is
+			// a credit once it is full. Here a network send step completes the instant the message is
 			// handed to the RDMA engine (see MscclChannel::SendRdma), so a producer can post
 			// every iteration back to back. That makes injection no more aggressive than the
 			// unpipelined case -- which posts the whole chunk at once regardless -- but it does
@@ -723,7 +738,7 @@ namespace ns3 {
 			// SendOverhead attribute: how long after a send is posted its message reaches the NIC's
 			// qp, per message (every lane of every sub-transfer, and every rcs forward). A latency,
 			// not an occupancy: messages posted together wait it concurrently, the step itself
-			// completes on posting as before, and ACKs never pay it. 0, the default, is the
+			// does not wait it out (an NVLink send's does), and ACKs never pay it. 0, the default, is the
 			// unchanged behaviour. For a host-staged fabric (GPUDirect off), it carries the
 			// per-message staging cost that would otherwise sit on the GPU-host link as a delay,
 			// where every packet and every ACK would pay it.

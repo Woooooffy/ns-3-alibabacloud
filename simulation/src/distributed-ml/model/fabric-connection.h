@@ -20,6 +20,9 @@ namespace ns3 {
 		// correctness check: the message then has a size and no contents.
 		uint8_t* data = nullptr;
 		Callback<void> onSent;        // the whole message has been acknowledged
+		// The message's last byte has left this node, arrived or not. RDMA only: UET, which never
+		// carries NVLink traffic, refuses a message that asks for it.
+		Callback<void> onWire;
 		uint32_t credits = 0;         // receiver credits it takes, once EnableCredits was called
 		// What the schedule asks of the network. A transport that cannot honour these ignores them.
 		uint32_t flowId = MSCCL_FLOW_ID_NONE; // the switches' forwarding key

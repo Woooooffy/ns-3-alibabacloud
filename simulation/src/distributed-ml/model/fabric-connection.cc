@@ -8,7 +8,7 @@ namespace ns3 {
 	RdmaConnection::RdmaConnection(Ptr<RdmaDriver> driver, Ptr<RdmaQueuePair> qp): m_driver(driver), m_qp(qp){}
 
 	void RdmaConnection::Send(const FabricMessage& msg, bool deferWake){
-		m_qp->PushMessage(msg.bytes, msg.data, msg.flowId, msg.onSent, Callback<void>(), msg.rate, msg.credits);
+		m_qp->PushMessage(msg.bytes, msg.data, msg.flowId, msg.onSent, msg.onWire, msg.rate, msg.credits);
 		// Diagnostic only: record what the schedule asked for at the moment it is asked
 		// for, so a run can report whether its rates were applied, ignored, or (for a
 		// message of a single MTU) not expressible at all. See RdmaHw::PaceStats.

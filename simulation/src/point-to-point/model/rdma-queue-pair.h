@@ -134,7 +134,9 @@ public:
 		// Receiver credits this qp must have been granted, counting this message, before its
 		// first byte may go out (see m_creditGated). 0 on a qp that is not credit-gated.
 		uint64_t m_creditSeq = 0;
-		Callback<void> m_notifyAppFinish;
+		Callback<void> m_notifyAppFinish; // every byte has been acknowledged
+		// The last byte has left the NIC (its packet is fully serialized), whether or not it has
+		// arrived. Fires once: a retransmission does not repeat it.
 		Callback<void> m_notifyAppSent;
 	};
 	// A deque rather than a queue because the qp sends out of a different element than it
@@ -169,6 +171,10 @@ public:
 	// path is derived from this rather than from front(), since each message on a persistent
 	// qp can carry its own source buffer, flow id and pacing cap.
 	const RdmaMessage* GetSendingMessage();
+	// The sending message's m_notifyAppSent, taken off it when the packet that ends it is built;
+	// m_sentNotify holds it until that packet is serialized (RdmaHw::SendPacketComplete).
+	Callback<void> TakeCurNotifySent();
+	Callback<void> m_sentNotify;
 	uint8_t* GetCurSrcDataPtr(); // sending message's srcDataPtr, or nullptr if none/not sendable
 	uint64_t GetCurMsgStartSeq(); // sending message's m_startSeq, or snd_nxt if none sendable
 	uint32_t GetCurMscclFlowId(); // sending message's mscclFlowId, or this qp's own (fallback) if none

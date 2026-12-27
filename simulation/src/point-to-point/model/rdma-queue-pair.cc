@@ -201,6 +201,15 @@ const RdmaQueuePair::RdmaMessage* RdmaQueuePair::GetSendingMessage(){
 	return nullptr; // everything queued is already on the wire
 }
 
+Callback<void> RdmaQueuePair::TakeCurNotifySent(){
+	RdmaMessage* msg = const_cast<RdmaMessage*>(GetSendingMessage()); // an element of m_messages
+	if (msg == nullptr)
+		return Callback<void>();
+	Callback<void> notify = msg->m_notifyAppSent;
+	msg->m_notifyAppSent = Callback<void>();
+	return notify;
+}
+
 uint8_t* RdmaQueuePair::GetCurSrcDataPtr(){
 	const RdmaMessage* msg = GetSendingMessage();
 	return msg == nullptr ? nullptr : msg->m_srcDataPtr;

@@ -1,5 +1,6 @@
 #include "uet-transport.h"
 
+#include "ns3/abort.h"
 #include "ns3/log.h"
 #include "ns3/nvswitch-node.h"
 #include "ns3/qbb-channel.h"
@@ -195,6 +196,7 @@ namespace ns3 {
 	// deferWake needs no counterpart. Receive callbacks run once htsim has finished with the packet,
 	// its ACK included, and a message posted from one starts in an htsim event of its own.
 	void UetConnection::Send(const FabricMessage& msg, bool /*deferWake*/){
+		NS_ABORT_MSG_UNLESS(msg.onWire.IsNull(), "UET does not report when a message has left the node.");
 		uet::Connection::SentCallback onSent;
 		if (!msg.onSent.IsNull()) onSent = [cb = msg.onSent]() mutable { cb(); };
 		m_conn->Send(msg.bytes, msg.data, std::move(onSent), msg.credits);

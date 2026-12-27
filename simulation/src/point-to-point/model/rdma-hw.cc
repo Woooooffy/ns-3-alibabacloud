@@ -585,6 +585,14 @@ int RdmaHw::SendPacketComplete(Ptr<Packet> p, CustomHeader &ch)
 			QpComplete(qp);
 		}
 	}
+
+	// The packet that ended a message is on the wire (see GetNxtPacket). A NIC serializes one
+	// packet at a time and a qp keeps to one NIC, so this is that packet.
+	if (!qp->m_sentNotify.IsNull()){
+		Callback<void> notify = qp->m_sentNotify;
+		qp->m_sentNotify = Callback<void>();
+		notify();
+	}
 	return 0;
 }
 
@@ -1035,6 +1043,10 @@ Ptr<Packet> RdmaHw::GetNxtPacket(Ptr<RdmaQueuePair> qp){
 	// there. Every other qp->GetCur* call in this function has the same window and is likewise
 	// only correct because it happens before the advance.
 	qp->lastPktRate = qp->GetCurRate();
+	// Likewise before the advance: SendPacketComplete reports the message as sent once this
+	// packet, its last, has been serialized.
+	if (lastPktOfMsg)
+		qp->m_sentNotify = qp->TakeCurNotifySent();
 	// source pointer, if any, belongs to the message snd_nxt is currently in -- which is not
 	// necessarily the front one, since the qp may be pipelining ahead of the oldest
 	// unacknowledged message -- and is indexed relative to that message's own start offset
