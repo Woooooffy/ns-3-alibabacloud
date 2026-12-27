@@ -7,7 +7,8 @@
 
 namespace ns3
 {
-	// Who holds what in a variable-size collective (allgatherv, alltoallv), read from the
+	// Who holds what in a variable-size collective (allgatherv, alltoallv,
+	// reduce_scatterv), read from the
 	// <xml>.layout.json that TE-CCL's ncclize writes next to the XML.
 	//
 	// The simulation does not need this: every XML step carries its own buffer offsets. The parser
@@ -17,7 +18,9 @@ namespace ns3
 	// Every offset and length is in XML chunks, which are all chunkBytes long; ranks differ only in
 	// how many they have.
 	struct CollectiveLayout {
-		struct Block {          // one piece of a GPU's output
+		// One piece of a GPU's output. In a reduce_scatterv the output is one block from every
+		// participant, all at the same place: blocks that overlap are summed.
+		struct Block {
 			int src;            // the GPU whose input it comes from
 			int srcOff;         // where it starts in src's input
 			int dstOff;         // where it lands in this GPU's output
@@ -34,7 +37,7 @@ namespace ns3
 		std::map<int, Gpu> gpus;        // the participants, by GPU id
 	};
 
-	// Reads the layout of a `coll` ("allgatherv" or "alltoallv") from `path`. False, with the
+	// Reads the layout of a `coll` ("allgatherv", "alltoallv" or "reduce_scatterv") from `path`. False, with the
 	// reason in `err`, if the file is missing, is for another collective, or contradicts itself.
 	bool LoadCollectiveLayout(const std::string& path, const std::string& coll,
 		CollectiveLayout& out, std::string& err);

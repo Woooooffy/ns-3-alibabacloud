@@ -98,7 +98,8 @@ enum CollectiveType {
 	REDUCESCATTER,
 	CUSTOM,
 	ALLGATHERV,
-	ALLTOALLV
+	ALLTOALLV,
+	REDUCESCATTERV
 };
 
 static_assert(UINT8_MAX > MSCCL_MAX_COUNT, "mscclMaxAllowedCount datatype must be smaller than the allowed datatype");

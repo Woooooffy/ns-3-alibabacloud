@@ -434,7 +434,7 @@ namespace ns3
 	  } else if (strcmp(collectiveType, "alltoallv") == 0){
 			collType = CollectiveType::ALLTOALLV;
 	  } else if (strcmp(collectiveType, "reduce_scatterv") == 0){
-			return RefuseXml("reduce_scatterv is not supported; of the variable-size collectives, only allgatherv and alltoallv are.");
+			collType = CollectiveType::REDUCESCATTERV;
 	  } else {
 			NS_LOG_WARN("MSCCL: collective type " << collectiveType << " is not supported.");
     	return AlgoParseResult::INVALID_USE_ERROR;
@@ -442,7 +442,8 @@ namespace ns3
 
 		// A variable-size collective: every chunk has `chunkbytes` bytes and each GPU its own number of
 		// them, which the layout file next to the XML describes.
-		if (collType == CollectiveType::ALLGATHERV || collType == CollectiveType::ALLTOALLV){
+		if (collType == CollectiveType::ALLGATHERV || collType == CollectiveType::ALLTOALLV
+			|| collType == CollectiveType::REDUCESCATTERV){
 			CollectiveLayout layout;
 			std::string err;
 			if (!LoadCollectiveLayout(std::string(file_path) + ".layout.json", m_collName, layout, err)) return RefuseXml(err);

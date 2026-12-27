@@ -55,8 +55,8 @@ namespace ns3
 			if (m_layout) NS_FATAL_ERROR("An " << m_collName << " has no one input chunk count; use GetLayout().");
 			return m_nInputChunks;
 		}
-		// What each GPU of an allgatherv or alltoallv holds, from the XML's .layout.json. Null for a
-		// fixed-size collective.
+		// What each GPU of a variable-size collective (allgatherv, alltoallv, reduce_scatterv) holds,
+		// from the XML's .layout.json. Null for a fixed-size one.
 		const CollectiveLayout* GetLayout() const { return m_layout ? &*m_layout : nullptr; }
 		// The XML's `coll`.
 		const std::string& GetCollName() const { return m_collName; }

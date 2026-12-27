@@ -70,7 +70,10 @@ namespace ns3
 				ids.push_back(id);
 			}
 
-			if (coll == "allgatherv"){
+			if (coll == "allgatherv" || coll == "reduce_scatterv"){
+				// Mirror images: a rank's shard is its input in one and its output in the other, and
+				// the whole buffer the reverse.
+				const bool reduce = coll == "reduce_scatterv";
 				std::vector<int> counts;
 				double total = 0;
 				for (const auto& r : ranks){
@@ -84,12 +87,15 @@ namespace ns3
 				RequireDispls(counts, displs, "displs");
 				for (size_t d = 0; d < n; ++d){
 					CollectiveLayout::Gpu& g = out.gpus[ids[d]];
-					g.inputChunks = counts[d];
-					g.outputChunks = Sum(counts);
-					g.sendBytes = ranks[d].at("bytes").get<double>();
-					g.recvBytes = total;
-					for (size_t s = 0; s < n; ++s)
-						if (counts[s]) g.blocks.push_back({ids[s], 0, displs[s], counts[s]});
+					g.inputChunks = reduce ? Sum(counts) : counts[d];
+					g.outputChunks = reduce ? counts[d] : Sum(counts);
+					const double shard = ranks[d].at("bytes").get<double>();
+					g.sendBytes = reduce ? total : shard;
+					g.recvBytes = reduce ? shard : total;
+					for (size_t s = 0; s < n; ++s){
+						if (reduce && counts[d]) g.blocks.push_back({ids[s], displs[d], 0, counts[d]});
+						if (!reduce && counts[s]) g.blocks.push_back({ids[s], 0, displs[s], counts[s]});
+					}
 				}
 			} else if (coll == "alltoallv"){
 				std::vector<std::vector<int>> send, sendAt;

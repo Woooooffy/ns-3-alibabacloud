@@ -107,10 +107,10 @@ namespace ns3{
 			void SetupAlltoall(AlgoTopology& topo, size_t input_elts);
 			CollectiveTestResult VerifyAlltoall(AlgoTopology& topo, size_t input_elts);
 
-			// Allgatherv and alltoallv, one pair for both: the parsed layout (AlgoTopology::GetLayout)
-			// says which block of whose input every piece of an output must hold. Input elements are
-			// numbered from 1 across all GPUs, so a block that is missing, misplaced or from the wrong
-			// GPU shows. chunk_elts is the app's ChunkSize. Buffers are exactly the XML's i_chunks,
+			// Allgatherv, alltoallv and reduce_scatterv, one pair for all: the parsed layout (AlgoTopology::GetLayout)
+			// says which block of whose input every piece of an output must hold. Every input
+			// element has a value of its own, so a block that is missing, misplaced, from the wrong
+			// GPU or, in a sum, counted twice shows. chunk_elts is the app's ChunkSize. Buffers are exactly the XML's i_chunks,
 			// o_chunks and s_chunks, on relays too. SetPassiveGpus and SetRelayGpus play no part.
 			void SetupV(AlgoTopology& topo, size_t chunk_elts);
 			CollectiveTestResult VerifyV(AlgoTopology& topo, size_t chunk_elts);

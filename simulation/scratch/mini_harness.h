@@ -195,7 +195,7 @@ struct Options {
 
     static constexpr uint64_t kDefaultInputBytes = 1ull << 20;
     uint64_t inputBytes = kDefaultInputBytes;
-    // allgatherv and alltoallv only, in place of inputBytes: ranks there have inputs of different
+    // Variable-size collectives (IsV) only, in place of inputBytes: ranks there have inputs of different
     // sizes, which the schedule fixes. This multiplies its chunk size, and so every transfer,
     // leaving the ratios between ranks, the routes and the order of steps as solved.
     double sizeScale = 1.0;
@@ -373,9 +373,9 @@ struct Options {
 
     void AddTo(CommandLine& cmd) {
         cmd.AddValue("inputBytes", "Total input size in bytes (one rank's whole input)", inputBytes);
-        cmd.AddValue("sizeScale", "allgatherv/alltoallv, in place of --inputBytes: multiplies the chunk size the schedule was solved for (1 = as solved)", sizeScale);
+        cmd.AddValue("sizeScale", "allgatherv/alltoallv/reduce_scatterv, in place of --inputBytes: multiplies the chunk size the schedule was solved for (1 = as solved)", sizeScale);
         cmd.AddValue("label", "Suffix for the congestion-monitor output CSVs", label);
-        cmd.AddValue("coll", "Collective to run: allgather | alltoall | reduce_scatter | reduce | allgatherv | alltoallv", coll);
+        cmd.AddValue("coll", "Collective to run: allgather | alltoall | reduce_scatter | reduce | allgatherv | alltoallv | reduce_scatterv", coll);
         cmd.AddValue("root", "Root rank of --coll=reduce", root);
         cmd.AddValue("rate", "Use the rate-annotated XML (false = the _no_rate ablation)", rate);
         cmd.AddValue("rateTargeting", "Treat per-flow XML rates as targets, not just caps", rateTargeting);
@@ -420,11 +420,12 @@ struct Options {
         if (coll == "reduce") return "red";
         if (coll == "allgatherv") return "agv";
         if (coll == "alltoallv") return "a2av";
+        if (coll == "reduce_scatterv") return "rsv";
         return "a2a";
     }
     bool IsAllgather() const { return coll == "allgather"; }
     // Ranks have different sizes, given by the XML's .layout.json.
-    bool IsV() const { return coll == "allgatherv" || coll == "alltoallv"; }
+    bool IsV() const { return coll == "allgatherv" || coll == "alltoallv" || coll == "reduce_scatterv"; }
 
     void Validate() {
         // Traces in logs/ are keyed by label, and two scenarios of the same scratch would
@@ -435,14 +436,14 @@ struct Options {
         if (nicSel != "schedule" && nicSel != "merged" && nicSel != "rr")
             NS_FATAL_ERROR("Unknown --nicSel value '" << nicSel << "' (expected schedule|merged|rr).");
         if (coll != "allgather" && coll != "alltoall" && coll != "reduce_scatter" && coll != "reduce" && !IsV())
-            NS_FATAL_ERROR("Unknown --coll value '" << coll << "' (expected allgather|alltoall|reduce_scatter|reduce|allgatherv|alltoallv).");
+            NS_FATAL_ERROR("Unknown --coll value '" << coll << "' (expected allgather|alltoall|reduce_scatter|reduce|allgatherv|alltoallv|reduce_scatterv).");
         if (!(sizeScale > 0) || !std::isfinite(sizeScale))
             NS_FATAL_ERROR("--sizeScale=" << sizeScale << " must be positive.");
         if (IsV() && inputBytes != kDefaultInputBytes)
             NS_FATAL_ERROR("--coll=" << coll << " takes no --inputBytes: its ranks have different sizes, which the"
                 " schedule fixes. Scale them all with --sizeScale.");
         if (!IsV() && sizeScale != 1.0)
-            NS_FATAL_ERROR("--sizeScale is for allgatherv and alltoallv; size a " << coll << " with --inputBytes.");
+            NS_FATAL_ERROR("--sizeScale is for allgatherv, alltoallv and reduce_scatterv; size a " << coll << " with --inputBytes.");
         if (mcast != "agg" && mcast != "ud")
             NS_FATAL_ERROR("Unknown --mcast value '" << mcast << "' (expected agg|ud).");
         if (checkLog != "silent" && checkLog != "minimal" && checkLog != "verbose")
@@ -925,7 +926,7 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
     if (layout) {
         // nccl-tests' definition, which TE-CCL reports too: the most any rank sends or receives, in
         // requested bytes (no padding), its own part included. For allgatherv that is the whole
-        // output, as for allgather above. For alltoallv it is one rank's bytes, where the alltoall
+        // output, as for allgather above, and for reduce_scatterv the whole input. For alltoallv it is one rank's bytes, where the alltoall
         // line above counts all ranks'; the second line gives that figure.
         double most = 0, all = 0;
         for (const auto& [id, g] : layout->gpus) {

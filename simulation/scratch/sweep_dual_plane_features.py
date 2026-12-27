@@ -339,7 +339,7 @@ GROUPS = {"mini": MINI_PROGRAMS, "partial": PARTIAL_SCENARIOS, "hetero": HETERO_
 # Collectives whose ranks have different sizes. Their size per GPU pair is the mean over all pairs,
 # so that they line up with the equal-size collective of the same total, and it is set through
 # --sizeScale: the sizes themselves come from the schedule's .layout.json.
-V_COLLS = ("allgatherv", "alltoallv")
+V_COLLS = ("allgatherv", "alltoallv", "reduce_scatterv")
 
 # Per-program overrides for the two numbers the sweep cannot read out of the source: a host's
 # total fabric egress (which only sizes the --nicBwInterval sampling period) and the per-NIC
@@ -471,7 +471,7 @@ class Program:
                              "with --sched if it has a variant suffix (hetero_case1's do: copy, nocopy).")
         with open(path) as f:
             ranks = json.load(f)["per_rank"]
-        if coll == "allgatherv":
+        if coll in ("allgatherv", "reduce_scatterv"):     # the shard is the pair's part in both
             return sum(r["bytes"] for r in ranks) / len(ranks)
         return sum(sum(r["send_bytes"]) for r in ranks) / len(ranks) ** 2
 
@@ -486,7 +486,7 @@ class Program:
         if not self.stem:
             return "<no schedule stem found in the source>"
         suffix = ({"allgather": "ag", "reduce_scatter": "rs", "allgatherv": "agv",
-                   "alltoallv": "a2av"}.get(coll, "a2a")
+                   "alltoallv": "a2av", "reduce_scatterv": "rsv"}.get(coll, "a2a")
                   if self.coll_abbreviated else coll)
         stem = self.stem + (f"_{self.scenario}" if self.scenario else "")
         return f"{stem}_{suffix}" + (f"_{sched}" if sched else "") + ".xml"
@@ -966,7 +966,7 @@ def main():
                     help=f"multiplicative gap between consecutive sizes (default {STEP}); "
                          "2 doubles the number of points, 8 quarters it")
     ap.add_argument("--coll", default="alltoall", choices=["alltoall", "allgather", "reduce_scatter", *V_COLLS],
-                    help="allgatherv and alltoallv: sizes are the mean over GPU pairs")
+                    help="allgatherv, alltoallv and reduce_scatterv: sizes are the mean over GPU pairs")
     ap.add_argument("--proto-chunk-bytes", type=parse_size, metavar="SIZE",
                     help=f"the programs' --protoChunkBytes (default {fmt_size(PROTO_CHUNK_BYTES)}); a larger "
                          "chunk runs the schedule several times over. 0 never does")

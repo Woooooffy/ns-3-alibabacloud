@@ -312,9 +312,16 @@ namespace ns3{
 		return starts;
 	}
 
-	// The value of input element k in the order InputStarts gives. Never 0 (what an output is cleared
-	// to) below 2^32 elements; beyond that values repeat, 16 GB apart.
-	static inline int32_t ValueV(size_t k){ return (int32_t)(uint32_t)(k + 1); }
+	// The value of input element k in the order InputStarts gives: k + 1 through MurmurHash3's 32-bit
+	// finalizer, which is one-to-one and keeps 0 at 0. So values are distinct and never 0 (what an
+	// output is cleared to) below 2^32 elements; beyond that they repeat, 16 GB apart. Hashed because
+	// a reduction sums them: with plain numbers two misplaced blocks could cancel out.
+	static inline uint32_t ValueV(size_t k){
+		uint32_t h = (uint32_t)(k + 1);
+		h ^= h >> 16; h *= 0x85ebca6b;
+		h ^= h >> 13; h *= 0xc2b2ae35;
+		return h ^ (h >> 16);
+	}
 
 	size_t CollectiveTester::BufferEltsV(AlgoTopology& topo, size_t chunk_elts){
 		size_t chunks = 0;
@@ -346,7 +353,7 @@ namespace ns3{
 			int32_t* in = (int32_t*) app->GetSrcBuffer()->dataBuffer;
 			int32_t* out = (int32_t*) app->GetDstBuffer()->dataBuffer;
 			const size_t inputElts = gpu.inputChunks * chunk_elts;
-			for (size_t k = 0; k < inputElts; ++k) in[k] = ValueV(starts.at(id) * chunk_elts + k);
+			for (size_t k = 0; k < inputElts; ++k) in[k] = (int32_t) ValueV(starts.at(id) * chunk_elts + k);
 			// What a GPU sends itself: a <copy> in the XML, which the simulator does not run.
 			for (const CollectiveLayout::Block& b : gpu.blocks)
 				if (b.src == id)
@@ -366,16 +373,18 @@ namespace ns3{
 			auto it = layout.gpus.find(id);
 			if (it == layout.gpus.end()) continue;   // a relay has no output
 			const int32_t* out = (const int32_t*) app->GetDstBuffer()->dataBuffer;
+			// Unsigned: a reduction's sums wrap, as the simulated ones do.
+			std::vector<uint32_t> want(it->second.outputChunks * chunk_elts, 0);
 			for (const CollectiveLayout::Block& b : it->second.blocks){
 				const size_t at = b.dstOff * chunk_elts;
 				const size_t from = (starts.at(b.src) + b.srcOff) * chunk_elts;
 				const size_t n = b.chunks * chunk_elts;
-				for (size_t k = 0; k < n && keepScanning; ++k){
-					if (out[at + k] == ValueV(from + k)) continue;
-					correct = false;
-					keepScanning = NoteMismatch(id, at + k, ValueV(from + k), out[at + k]);
-				}
-				if (!keepScanning) break;
+				for (size_t k = 0; k < n; ++k) want[at + k] += ValueV(from + k);
+			}
+			for (size_t k = 0; k < want.size() && keepScanning; ++k){
+				if (out[k] == (int32_t) want[k]) continue;
+				correct = false;
+				keepScanning = NoteMismatch(id, k, (int32_t) want[k], out[k]);
 			}
 			DumpIfVerbose(app, app->GetDstBuffer());
 		}

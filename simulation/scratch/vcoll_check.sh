@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks AllGatherV and AllToAllV: small hand-written schedules, broken copies of them that must be
+# Checks AllGatherV, AllToAllV and ReduceScatterV: small hand-written schedules, broken copies of them that must be
 # refused or caught, and TE-CCL's heterogeneous case 1 schedules. Build mini_1gpu_1nic and
 # hetero_case1 first, and run import_teccl_hetero.py for the last part.
 #
@@ -76,8 +76,6 @@ broken $relay 's/(type="s" srcbuf="o" srcoff=)"3"/\1"4"/'
 refused "send past the end of a buffer" "past the end of its buffer" allgatherv "$copy"
 broken $relay '/<gpu id="2"/,/<\/gpu>/{/tb|step/d;}'
 refused "participant without threadblocks" "no threadblock" allgatherv "$copy"
-broken $relay 's/coll="allgatherv"/coll="reduce_scatterv"/'
-refused "reduce_scatterv" "reduce_scatterv is not supported" allgatherv "$copy"
 refused "--coll of another collective" "is an alltoallv" allgatherv "$skew.xml"
 refused "--inputBytes" "takes no --inputBytes" alltoallv "$skew.xml" --inputBytes=4096
 refused "--sizeScale=0" "must be positive" alltoallv "$skew.xml" --sizeScale=0
@@ -87,35 +85,50 @@ broken $bip '/<gpu id="1"/,/<\/gpu>/{/send="3"/,/<\/tb>/{s/srcoff="1"/srcoff="X"
 if run $mini --coll=alltoallv --xml="$copy" && grep -q '^alltoallv incorrect\.' "$out"; then ok "swapped chunks: caught"
 else bad "swapped chunks: not caught"; fi
 
-# Case 1c's ranks all have the same size, so its AllGatherV is an AllGather too. Run as one, through
-# the fixed-size code, it must put the same bytes on every port and take the same time.
+# Case 1c's ranks all have the same size, so its AllGatherV is an AllGather too, and its
+# ReduceScatterV a ReduceScatter. Run as one, through the fixed-size code, each must put the same
+# bytes on every port and take the same time.
 hetero="hetero_case1 --sizeScale=0.015625"
-twin=hetero_case1_c_n1_agv_copy
-if [[ -f "$in/$twin.xml" ]]; then
-    util="$logs/switch_port_util_$tag.csv"
-    sed -E '1,/<algo/{s/coll="allgatherv"/coll="allgather"/;s/ chunkbytes="[^"]*"//;}' "$in/$twin.xml" \
-        >"$in/hetero_case1_c_n1_ag_$tag.xml"
-    cp "$json/$twin.json" "$json/hetero_case1_c_n1_ag_$tag.json"
-    run $hetero --scenario=c_n1 --coll=allgatherv --sched=copy; t_v="$(time_of)"
+as_fixed() { # <schedule> <collective> <its tag> <fixed-size collective> <its tag> <--inputBytes>
+    local twin="hetero_case1_c_n1_$3_$1" util="$logs/switch_port_util_$tag.csv" t_v t_fixed
+    if [[ ! -f "$in/$twin.xml" ]]; then
+        echo "SKIPPED  1c as $2 and as $4: no $twin.xml"; ((skipped++)); return
+    fi
+    sed -E "1,/<algo/{s/coll=\"$2\"/coll=\"$4\"/;s/ chunkbytes=\"[^\"]*\"//;}" "$in/$twin.xml" \
+        >"$in/hetero_case1_c_n1_$5_$tag.xml"
+    cp "$json/$twin.json" "$json/hetero_case1_c_n1_$5_$tag.json"
+    run $hetero --scenario=c_n1 --coll="$2" --sched="$1"; t_v="$(time_of)"
     cp "$util" "$util.v"
-    # 20 chunks of 2671875 / 64 bytes, to whole elements.
-    run hetero_case1 --scenario=c_n1 --coll=allgather --sched="$tag" --inputBytes=834960; t_fixed="$(time_of)"
-    if [[ -n "$t_v" && "$t_v" == "$t_fixed" ]] && cmp -s "$util.v" "$util"; then ok "1c as allgatherv and as allgather: both $t_v ns"
-    else bad "1c takes $t_v ns as allgatherv, $t_fixed ns as allgather (or their port traffic differs)"; fi
+    run hetero_case1 --scenario=c_n1 --coll="$4" --sched="$tag" --inputBytes="$6"; t_fixed="$(time_of)"
+    if [[ -n "$t_v" && "$t_v" == "$t_fixed" ]] && grep -q "^$4 verified\." "$out" && cmp -s "$util.v" "$util"; then
+        ok "1c as $2 and as $4: both $t_v ns"
+    else bad "1c takes $t_v ns as $2, $t_fixed ns as $4 (or fails, or their port traffic differs)"; fi
+}
+# A shard is 20 chunks of 2671875 / 64 bytes, to whole elements; a ReduceScatter's input is 32 of them.
+as_fixed copy allgatherv agv allgather ag 834960
+as_fixed innet reduce_scatterv rsv reduce_scatter rs $((32 * 834960))
+
+# One contribution overwrites the partial sum instead of adding to it.
+if [[ -f "$in/hetero_case1_c_n1_rsv_gpu.xml" ]]; then
+    broken hetero_case1_c_n1_rsv_gpu '1,/type="rrc"/s/type="rrc"/type="r"/'
+    if run $hetero --scenario=c_n1 --coll=reduce_scatterv --sched=gpu --xml="$copy" \
+        && grep -q '^reduce_scatterv incorrect\.' "$out"; then ok "lost contribution: caught"
+    else bad "lost contribution: not caught"; fi
 else
-    echo "SKIPPED  1c as allgatherv and as allgather: no $twin.xml"; ((skipped++))
+    echo "SKIPPED  lost contribution: no hetero_case1_c_n1_rsv_gpu.xml"; ((skipped++))
 fi
 
 for net in {a,b,c}_{n1,n2,n2t}; do
-    for sched in copy nocopy; do
-        if [[ ! -f "$in/hetero_case1_${net}_agv_$sched.xml" ]]; then
-            echo "SKIPPED  $net $sched: not imported"; ((skipped++)); continue
+    for kind in allgatherv:agv:copy allgatherv:agv:nocopy reduce_scatterv:rsv:innet reduce_scatterv:rsv:gpu; do
+        IFS=: read -r coll short sched <<<"$kind"
+        if [[ ! -f "$in/hetero_case1_${net}_${short}_$sched.xml" ]]; then
+            echo "SKIPPED  $net $coll $sched: not imported"; ((skipped++)); continue
         fi
-        verified "$net $sched at 1/64" allgatherv $hetero --scenario=$net --sched=$sched
+        verified "$net $coll $sched at 1/64" "$coll" $hetero --scenario=$net --sched=$sched
         [[ $full == 1 ]] || continue
-        if run hetero_case1 --scenario=$net --coll=allgatherv --sched=$sched --correctness=0; then
-            ok "$net $sched: $(time_of) ns, $(sed -n 's/^allgatherv algorithm bandwidth: //p' "$out")"
-        else bad "$net $sched at full size"; fi
+        if run hetero_case1 --scenario=$net --coll="$coll" --sched=$sched --correctness=0; then
+            ok "$net $coll $sched: $(time_of) ns, $(sed -n "s/^$coll algorithm bandwidth: //p" "$out")"
+        else bad "$net $coll $sched at full size"; fi
     done
 done
 

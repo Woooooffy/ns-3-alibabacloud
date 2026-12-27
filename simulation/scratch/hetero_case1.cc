@@ -14,10 +14,12 @@
 //     gen_scratch.py <TE-CCL>/teccl/topologies/hetero_case1_a_n1.topo  scratch/hetero_case1.cc
 //
 // Schedules: import_teccl_hetero.py copies TE-CCL's into xml_input/ and json_input/, named as
-// mini_harness.h derives them, hetero_case1_<scenario>_<ag|a2a|agv|a2av>[_<sched>][_no_rate]:
+// mini_harness.h derives them, hetero_case1_<scenario>_<ag|a2a|agv|a2av|rsv>[_<sched>][_no_rate]:
 //     ./ns3 run "hetero_case1 --scenario=a_n1 --coll=allgatherv --sched=copy --correctness=0"
 //     ./ns3 run "hetero_case1 --scenario=a_n1 --coll=allgatherv --sched=copy --sizeScale=0.015625"
-// allgatherv: copy uses switch multicast, nocopy does not. The sizes are the schedule's own; the
+//     ./ns3 run "hetero_case1 --scenario=a_n1 --coll=reduce_scatterv --sched=innet --correctness=0"
+// allgatherv: copy uses switch multicast, nocopy does not. reduce_scatterv: innet reduces at the
+// network switches too, gpu at GPUs only. The sizes are the schedule's own; the
 // correctness check at full size needs ~56 GB, so check at a small --sizeScale, as in the second
 // line. allgather and alltoall are the equal-size workloads, sized with --inputBytes as elsewhere.
 
