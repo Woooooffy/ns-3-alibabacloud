@@ -1569,6 +1569,17 @@ namespace ns3 {
 					MakeBooleanAccessor(&CollectivesApplication::m_honorRemoteDeps),
 					MakeBooleanChecker())
 				.AddAttribute(
+					"HonorNvlinkDeps",
+					"Honor the XML NVLink ordering gates (nvdepid/nvdeps): hold a send until the named "
+					"send of the same GPU has completed, which for an NVLink peer is when its bytes are "
+					"on the link. They keep a GPU's NVLink sends near the order the schedule planned. "
+					"Independent of HonorNetDeps and HonorRemoteDeps. Off by default: a run without the "
+					"schedule's enforcement, or over UET, must not be shaped by them. Never needed for "
+					"correct data, which depid/deps alone ensure.",
+					BooleanValue(false),
+					MakeBooleanAccessor(&CollectivesApplication::m_honorNvlinkDeps),
+					MakeBooleanChecker())
+				.AddAttribute(
 					"RemoteNotifyDelay",
 					"Latency of one remote pacing notification, from the notifying recv's "
 					"completion to its arrival at the waiting GPU. Negative (the default) uses half "
@@ -2051,6 +2062,22 @@ namespace ns3 {
 					<< " needFlag=" << needFlag << " netFlag=" << netDepTB->netFlag
 					<< " t=" << Simulator::Now().GetNanoSeconds());
 				netDepTB->netTryReschedule.insert(bid);
+				return;
+			}
+		}
+		// NVLink ordering gate (XML nvdepid/nvdeps). Same placement rationale. The producer is an
+		// NVLink send, whose step flag moves when its bytes are on the link, so this waits on the
+		// same flag as depid below; only the switch differs.
+		if (m_honorNvlinkDeps && tran->nvDepBid != MSCCL_NVDEP_NONE){
+			TBState* nvDepTB = &m_TBStates[tran->nvDepBid];
+			const int64_t needFlag = COMPUTE_FLAG(m_currWorkId, tbState->iter, tran->nvDepStep);
+			if (needFlag > nvDepTB->flag){
+				NS_LOG_DEBUG("GPU " << nodeId << " TB=" << (int)bid << " sid=" << sid
+					<< " BLOCKED on NVLink send of TB=" << (int)tran->nvDepBid
+					<< " step=" << tran->nvDepStep
+					<< " needFlag=" << needFlag << " flag=" << nvDepTB->flag
+					<< " t=" << Simulator::Now().GetNanoSeconds());
+				nvDepTB->tryReschedule.insert(bid);
 				return;
 			}
 		}

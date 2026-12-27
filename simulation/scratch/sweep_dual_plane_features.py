@@ -25,7 +25,7 @@ Eight configurations per size by default: a baseline with every feature off, one
 on alone (flow ids paired with schedule-pinned NICs, since routing by flow id says nothing
 useful about connections injected on whichever NIC), two subtractions from the full set
 (everything except the rate annotations, and everything except the netDeps edges -- dropping
-both at once is the flowId+nic run), and one with all of them on (the scratch's own defaults).
+both at once is the flowId+nic run), and one with all of them on (the scratch's own defaults, plus --nvlinkDeps=1).
 
 A ninth, `milp`, is opt-in via --configs: EXACTLY the baseline flags, run against a schedule
 VARIANT (--sched=milp) that fixes one chunk per src-dst GPU pair, so the algorithm makes no
@@ -102,7 +102,7 @@ SCRATCH_DIR = HERE                                  # simulation/scratch, where 
 
 # name -> the flags that differ from the scratch's own defaults.
 # baseline is everything off; each feature run turns one feature back on, and "all" is the
-# scratch's own defaults.
+# scratch's own defaults plus nvlinkDeps, which the scratches leave off.
 #
 # flowId is deliberately NOT tested alone: per-flow switch forwarding only steers a packet the
 # schedule already put on the right plane, so with merged NICs the routing rules would mostly
@@ -117,12 +117,12 @@ CONFIGS = collections.OrderedDict([
     ("flowId+nic", dict(rate=0, netDeps=0, flowId=1, nicSel="schedule", remoteDeps=0)),
     # Everything on except the rate-annotated XML: isolates what the schedule's per-flow rates
     # buy once the rest of the machinery is already in force.
-    ("noRate",     dict(rate=0, netDeps=1, flowId=1, nicSel="schedule", remoteDeps=1)),
+    ("noRate",     dict(rate=0, netDeps=1, flowId=1, nicSel="schedule", remoteDeps=1, nvlinkDeps=1)),
     # The same subtraction for the schedule's cross-rank dependencies. Dropping netDeps AND
     # rate together needs no config of its own: with only four knobs that is exactly the
     # flowId+nic run above.
-    ("noNetDeps",  dict(rate=1, netDeps=0, flowId=1, nicSel="schedule", remoteDeps=1)),
-    ("all",        dict(rate=1, netDeps=1, flowId=1, nicSel="schedule", remoteDeps=1)),
+    ("noNetDeps",  dict(rate=1, netDeps=0, flowId=1, nicSel="schedule", remoteDeps=1, nvlinkDeps=1)),
+    ("all",        dict(rate=1, netDeps=1, flowId=1, nicSel="schedule", remoteDeps=1, nvlinkDeps=1)),
     # The "baseline baseline": the same flags as baseline, but against a schedule variant
     # (--sched) that fixes strictly one chunk per src-dst GPU pair, so the algorithm itself
     # makes no multipath decision -- direct point-to-point traffic, ECMP-forwarded, unpaced,
@@ -155,7 +155,7 @@ CONFIGS = collections.OrderedDict([
     # kept, routed by json_input/<stem>_<coll>_optccl.json), so the features are measured on a
     # schedule that is not ours too.
     ("optccl",     dict(rate=0, netDeps=0, flowId=0, nicSel="merged", remoteDeps=0, sched="optccl")),
-    ("optccl-all", dict(rate=1, netDeps=1, flowId=1, nicSel="schedule", remoteDeps=1, sched="optccl")),
+    ("optccl-all", dict(rate=1, netDeps=1, flowId=1, nicSel="schedule", remoteDeps=1, nvlinkDeps=1, sched="optccl")),
     # Which of those features earns its place, on one and the same schedule. `optccl` cannot be the
     # zero for that: its XML is a separate lowering with no net gates, flow ids
     # or remote gates in it, so turning a feature on there with --rate=0 would do nothing,
@@ -167,9 +167,9 @@ CONFIGS = collections.OrderedDict([
     ("optccl-deps",      dict(rate=0, netDeps=1, flowId=0, nicSel="merged", remoteDeps=1, sched="optccl-feat")),
     ("optccl-nic",       dict(rate=0, netDeps=0, flowId=0, nicSel="schedule", remoteDeps=0, sched="optccl-feat")),
     ("optccl-route",     dict(rate=0, netDeps=0, flowId=1, nicSel="schedule", remoteDeps=0, sched="optccl-feat")),
-    ("optccl-noRate",    dict(rate=0, netDeps=1, flowId=1, nicSel="schedule", remoteDeps=1, sched="optccl-feat")),
+    ("optccl-noRate",    dict(rate=0, netDeps=1, flowId=1, nicSel="schedule", remoteDeps=1, nvlinkDeps=1, sched="optccl-feat")),
     ("optccl-noDeps",    dict(rate=1, netDeps=0, flowId=1, nicSel="schedule", remoteDeps=0, sched="optccl-feat")),
-    ("optccl-noRoute",   dict(rate=1, netDeps=1, flowId=0, nicSel="merged", remoteDeps=1, sched="optccl-feat")),
+    ("optccl-noRoute",   dict(rate=1, netDeps=1, flowId=0, nicSel="merged", remoteDeps=1, nvlinkDeps=1, sched="optccl-feat")),
     # The same schedules over Ultra Ethernet instead of RDMA (--transport=uet, src/uet/README.md):
     # what a transport that balances and paces traffic by itself does with them. Flow ids, NIC
     # pins and rates have no meaning there and are off. uet-p2p against p2p is the transport alone;
@@ -185,14 +185,18 @@ CONFIGS = collections.OrderedDict([
     ("uet-optccl",      dict(rate=0, netDeps=0, flowId=0, nicSel="rr", remoteDeps=0, sched="optccl", transport="uet")),
     ("uet-optccl-deps", dict(rate=0, netDeps=1, flowId=0, nicSel="rr", remoteDeps=1, sched="optccl-feat", transport="uet")),
     # Everything on except the scheduled paths: NICs merged, ECMP in the fabric.
-    ("noRoute",      dict(rate=1, netDeps=1, flowId=0, nicSel="merged", remoteDeps=1, optin=True)),
+    ("noRoute",      dict(rate=1, netDeps=1, flowId=0, nicSel="merged", remoteDeps=1, nvlinkDeps=1, optin=True)),
     # The remote pacing gates (remotedep/remotenotify) as their own knob, alone and subtracted
     # from the full set. Opt-in: only schedules that carry remote gates (2B and 2C today) can tell these
     # apart from baseline and all, so on everything else they would be duplicate runs. The
     # default configs above still set remoteDeps explicitly -- off wherever a feature is being
     # isolated, on in the "everything" columns -- so no column depends on the scratch default.
     ("remoteDeps",   dict(rate=0, netDeps=0, flowId=0, nicSel="merged", remoteDeps=1, optin=True)),
-    ("noRemoteDeps", dict(rate=1, netDeps=1, flowId=1, nicSel="schedule", remoteDeps=0, optin=True)),
+    ("noRemoteDeps", dict(rate=1, netDeps=1, flowId=1, nicSel="schedule", remoteDeps=0, nvlinkDeps=1, optin=True)),
+    # The same pair for the NVLink ordering gates (nvdepid, from ncclize --nvlink-order-window).
+    # A config that does not name nvlinkDeps runs with it off: every baseline, and all of UET.
+    ("nvlinkDeps",   dict(rate=0, netDeps=0, flowId=0, nicSel="merged", remoteDeps=0, nvlinkDeps=1, optin=True)),
+    ("noNvlinkDeps", dict(rate=1, netDeps=1, flowId=1, nicSel="schedule", remoteDeps=1, optin=True)),
 ])
 BASELINE = "baseline"
 # --sync-blocks does not add a config; it re-runs whichever configs were asked for with the
@@ -654,6 +658,7 @@ def run_one(pair_bytes, name, flags, args, prog, no_build):
             # Only scratches that know the knob get it; the others have no remote-gate support
             # and every one of their runs is remoteDeps-off by construction.
             *([f"--remoteDeps={flags['remoteDeps']}"] if "remoteDeps" in prog.flags else []),
+            *([f"--nvlinkDeps={flags.get('nvlinkDeps', 0)}"] if "nvlinkDeps" in prog.flags else []),
             # --sched / --scenario are OMITTED when empty rather than passed as "": ns-3's
             # CommandLineHelper::UserItemParse feeds the value to `istringstream >> val`,
             # which sets failbit on an empty string, so `--sched=` is rejected outright

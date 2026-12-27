@@ -219,6 +219,10 @@ struct Options {
     // Honor the XML remote pacing gates (remotedep/remotedeps on a send, remotenotify on the
     // remote recv that releases it). Independent of netDeps; only 2B and 2C carry any today.
     bool remoteDeps = true;
+    // Honor the XML nvdepid/nvdeps gates, which keep a GPU's NVLink sends near their planned
+    // order. Off unless asked for, so baselines run a gated XML as they would the ungated one.
+    // UET runs never honor them.
+    bool nvlinkDeps = false;
     // Network-side only: put the schedule's flow id on the wire and install the per-flow
     // forwarding table from the JSON, so switches route by it instead of hashing ECMP. When
     // false the header is not merely ignored, it is never added, so neither arm carries its 4
@@ -386,6 +390,7 @@ struct Options {
         cmd.AddValue("nicSel", "NIC selection: schedule (switch JSON pins the NIC) | merged (NCCL-style merged NIC, one qp per NIC) | rr (one qp per connection, round-robin NICs)", nicSel);
         cmd.AddValue("netDeps", "Honor the XML netdepid/netdeps network dependences and the p-suffixed epoch-pacing depids (false = release every buffer-ready send immediately)", netDeps);
         cmd.AddValue("remoteDeps", "Honor the XML remotedep/remotenotify cross-GPU pacing gates, independently of netDeps (false = no notification is sent or waited on)", remoteDeps);
+        cmd.AddValue("nvlinkDeps", "Honor the XML nvdepid/nvdeps gates, which keep each GPU's NVLink sends near their planned order (default false, and always false with --transport=uet)", nvlinkDeps);
         cmd.AddValue("qlenRows", "Write the per-packet switch queue trace (0 = only the per-port peak summary)", qlenRows);
         cmd.AddValue("nicBwInterval", "Sample every GPU NIC's transmitted bytes this often, in ns (0 = off)", nicBwIntervalNs);
         cmd.AddValue("checkLog", "Correctness-check logging: silent | minimal | verbose", checkLog);
@@ -448,7 +453,7 @@ struct Options {
             NS_FATAL_ERROR("Unknown --mcast value '" << mcast << "' (expected agg|ud).");
         if (checkLog != "silent" && checkLog != "minimal" && checkLog != "verbose")
             NS_FATAL_ERROR("Unknown --checkLog value '" << checkLog << "' (expected silent|minimal|verbose).");
-        uet.Validate(flowId, nicSel);
+        uet.Validate(flowId, nicSel, nvlinkDeps);
         g_qlenRows = qlenRows;
         // Defaults for objects the topology creates, so they must precede its first node.
         if (switchBufferMB < 1 || switchBufferMB > 4095)
@@ -617,6 +622,7 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
     app_helper.SetAttribute("NetworkFlowIds", BooleanValue(opt.flowId));
     app_helper.SetAttribute("HonorNetDeps", BooleanValue(opt.netDeps));
     app_helper.SetAttribute("HonorRemoteDeps", BooleanValue(opt.remoteDeps));
+    app_helper.SetAttribute("HonorNvlinkDeps", BooleanValue(opt.nvlinkDeps));
     app_helper.SetAttribute("MulticastTransport", StringValue(opt.mcast == "ud" ? "UD" : "AGG"));
     // Set per switch rather than through Config::SetDefault: the scratches create their
     // switches before SetRdmaDefaults runs, so a default would come too late.
@@ -826,6 +832,7 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
     }
     std::cout << "Network deps (netdepid/netdeps): " << (opt.netDeps ? "honored" : "skipped") << std::endl;
     std::cout << "Remote deps (remotedep/remotenotify): " << (opt.remoteDeps ? "honored" : "skipped") << std::endl;
+    if (opt.nvlinkDeps) std::cout << "NVLink deps (nvdepid/nvdeps): honored" << std::endl;
     if (!opt.sendOverheadByPeerNs.empty())
         std::cout << "Send overhead: per path (on posting, before the NIC; ACKs exempt): " << opt.sendOverheadNote << std::endl;
     else

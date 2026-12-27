@@ -620,6 +620,7 @@ namespace ns3 {
 			uint32_t GetProtoChunkBytes() const { return m_protoChunkBytes; }
 			bool GetHonorNetDeps() const { return m_honorNetDeps; }
 			bool GetHonorRemoteDeps() const { return m_honorRemoteDeps; }
+			bool GetHonorNvlinkDeps() const { return m_honorNvlinkDeps; }
 			MulticastTransport GetMulticastTransport() const { return m_mcastTransport; }
 			// The receiver set of multicast threadblock `bid` (mscclThreadBlock::sendPeers), or
 			// empty if it is not one.
@@ -803,6 +804,9 @@ namespace ns3 {
 			// nothing and remotedep waits on nothing, so the run is identical to one on a
 			// schedule without remote gates.
 			bool m_honorRemoteDeps = true;
+			// HonorNvlinkDeps attribute. Off by default, unlike the two above, so that a run that does
+			// not ask for the NVLink order is the run of the same schedule without the gates.
+			bool m_honorNvlinkDeps = false;
 			// MulticastTransport attribute: how switch-multicast connections get reliability.
 			MulticastTransport m_mcastTransport = MCAST_ACK_AGGREGATION;
 			// RemoteNotifyDelay attribute: latency of one notification. Negative (the default)

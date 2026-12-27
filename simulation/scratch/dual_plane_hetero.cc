@@ -221,6 +221,10 @@ int main(int argc, char *argv[]) {
     // Honor the XML remote pacing gates (remotedep/remotedeps on a send, remotenotify on the
     // remote recv that releases it). Independent of netDeps; only 2B and 2C carry any today.
     bool remoteDeps = true;
+    // Honor the XML nvdepid/nvdeps gates, which keep a GPU's NVLink sends near their planned
+    // order. Off unless asked for, so baselines run a gated XML as they would the ungated one.
+    // UET runs never honor them.
+    bool nvlinkDeps = false;
     // Network-side only: put the schedule's flow id on the wire and install the per-flow
     // forwarding table from the JSON, so switches route by it instead of hashing ECMP. When
     // false the header is not merely ignored, it is never added, so neither arm carries its 4
@@ -284,6 +288,7 @@ int main(int argc, char *argv[]) {
     cmd.AddValue("nicSel", "NIC selection: schedule (switch JSON pins the NIC) | merged (NCCL-style merged NIC, one qp per NIC) | rr (one qp per connection, round-robin NICs)", nicSel);
     cmd.AddValue("netDeps", "Honor the XML netdepid/netdeps network dependences and the p-suffixed epoch-pacing depids (false = release every buffer-ready send immediately)", netDeps);
     cmd.AddValue("remoteDeps", "Honor the XML remotedep/remotenotify cross-GPU pacing gates, independently of netDeps (false = no notification is sent or waited on)", remoteDeps);
+    cmd.AddValue("nvlinkDeps", "Honor the XML nvdepid/nvdeps gates, which keep each GPU's NVLink sends near their planned order (default false, and always false with --transport=uet)", nvlinkDeps);
     cmd.AddValue("qlenRows", "Write the per-packet switch queue trace (0 = only the per-port peak summary, which is all a large sweep can afford on disk)", qlenRows);
     cmd.AddValue("nicBwInterval", "Sample every GPU NIC's transmitted bytes this often, in ns (0 = off). Try 100 at 1MB, 2000 at 128MB.", nicBwIntervalNs);
     cmd.AddValue("checkLog", "Correctness-check logging: silent | minimal | verbose", checkLog);
@@ -299,7 +304,7 @@ int main(int argc, char *argv[]) {
 
     if (nicSel != "schedule" && nicSel != "merged" && nicSel != "rr")
         NS_FATAL_ERROR("Unknown --nicSel value '" << nicSel << "' (expected schedule|merged|rr).");
-    uet.Validate(flowId, nicSel);
+    uet.Validate(flowId, nicSel, nvlinkDeps);
     if (coll != "allgather" && coll != "alltoall")
         NS_FATAL_ERROR("Unknown --coll value '" << coll << "' (expected allgather|alltoall).");
 
@@ -885,6 +890,7 @@ int main(int argc, char *argv[]) {
     app_helper.SetAttribute("NetworkFlowIds", BooleanValue(flowId));
     app_helper.SetAttribute("HonorNetDeps", BooleanValue(netDeps));
     app_helper.SetAttribute("HonorRemoteDeps", BooleanValue(remoteDeps));
+    app_helper.SetAttribute("HonorNvlinkDeps", BooleanValue(nvlinkDeps));
     ApplicationContainer apps = app_helper.Install<GPU>(topo);
     Ptr<UetTransport> uetTransport = uet.Install(gpunodes, apps, LOG_DIR, label);
 
@@ -1053,6 +1059,7 @@ int main(int argc, char *argv[]) {
     }
     std::cout << "Network deps (netdepid/netdeps): " << (netDeps ? "honored" : "skipped") << std::endl;
     std::cout << "Remote deps (remotedep/remotenotify): " << (remoteDeps ? "honored" : "skipped") << std::endl;
+    if (nvlinkDeps) std::cout << "NVLink deps (nvdepid/nvdeps): honored" << std::endl;
     std::cout << "Algorithm XML: " << XML_ALGO << std::endl;
     if (!uetTransport) {
         std::cout << "Switch queue trace: " << (qlenRows ? qlenPath : std::string("(rows off)")) << std::endl;

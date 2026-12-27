@@ -155,6 +155,13 @@ struct mscclTransfer {
   // an unthrottled release of every flow at once.
   int16_t netDepBid;
   int16_t netDepStep;
+  // NVLink ordering gate (XML "nvdepid"/"nvdeps"): this send may not start until step `nvDepStep`
+  // of threadblock `nvDepBid`, a send of this same GPU, has completed. Both -1 when unused. It is
+  // checked against the ordinary step flag, as depid is, because a send step to an NVLink peer ends
+  // when its bytes are on the link. It has its own name because it orders bandwidth, not data:
+  // depid is obeyed by every run, this one only while the HonorNvlinkDeps attribute is on.
+  int16_t nvDepBid;
+  int16_t nvDepStep;
   // Remote (cross-GPU) pacing gate (XML "remotedep"/"remotedeps"): this send may not start until
   // this GPU has received `remoteDepOrdinal` notifications from GPU `remoteDepRank` in the
   // current pipeline pass. Both -1 when unused. Addressed by rank and count rather than by
@@ -173,6 +180,8 @@ struct mscclTransfer {
 #define MSCCL_GATE_NONE ((int16_t)-1)
 // Sentinel for netDepBid/netDepStep: this op has no network dependence.
 #define MSCCL_NETDEP_NONE ((int16_t)-1)
+// Sentinel for nvDepBid/nvDepStep: this op has no NVLink ordering gate.
+#define MSCCL_NVDEP_NONE ((int16_t)-1)
 // Sentinel for remoteDepRank/remoteDepOrdinal: this op waits on no remote notification.
 #define MSCCL_REMOTEDEP_NONE ((int16_t)-1)
 // Suffix on an XML depid value marking it as an epoch-pacing gate (see
@@ -223,6 +232,9 @@ inline std::ostream& operator<<(std::ostream& os, const mscclTransfer& t) {
   }
   if (t.netDepBid != MSCCL_NETDEP_NONE) {
     os << ", netDep=(tb " << t.netDepBid << ", step " << t.netDepStep << ")";
+  }
+  if (t.nvDepBid != MSCCL_NVDEP_NONE) {
+    os << ", nvDep=(tb " << t.nvDepBid << ", step " << t.nvDepStep << ")";
   }
   if (t.remoteDepRank != MSCCL_REMOTEDEP_NONE) {
     os << ", remoteDep=(gpu " << t.remoteDepRank << ", #" << t.remoteDepOrdinal << ")";

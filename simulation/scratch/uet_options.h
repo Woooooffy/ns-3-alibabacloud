@@ -31,12 +31,14 @@ struct UetOptions {
     }
 
     // After parsing. Over UET nothing would read flow ids or NIC pins, so no switch JSON is needed.
-    void Validate(bool& flowId, std::string& nicSel) const {
+    // The NVLink ordering gates are part of enforcing the schedule, which a UET run does without.
+    void Validate(bool& flowId, std::string& nicSel, bool& nvlinkDeps) const {
         if (transport != "rdma" && transport != "uet")
             NS_FATAL_ERROR("Unknown --transport value '" << transport << "' (expected rdma|uet).");
         if (On()) {
             flowId = false;
             nicSel = "rr";
+            nvlinkDeps = false;
         }
     }
 

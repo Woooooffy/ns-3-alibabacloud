@@ -155,6 +155,7 @@ namespace ns3
 		NodeContainer m_gpuNodes;
 		NodeContainer m_switchNodes;
 		int m_nNetDeps = 0;                  // netdepid/netdeps pairs honored, for the parse summary
+		int m_nNvlinkDeps = 0;               // nvdepid/nvdeps gates, for the parse summary
 		int m_nPacingDeps = 0;               // depid="<n>p" epoch-pacing gates, for the parse summary
 		int m_nRemoteDeps = 0;               // remotedep/remotedeps gates, for the parse summary
 		int m_nRemoteNotifies = 0;           // remotenotify entries, for the parse summary
