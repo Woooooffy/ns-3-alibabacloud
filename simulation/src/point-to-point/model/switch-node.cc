@@ -65,6 +65,14 @@ TypeId SwitchNode::GetTypeId (void)
 			BooleanValue(false),
 			MakeBooleanAccessor(&SwitchNode::m_customFlowForwarding),
 			MakeBooleanChecker())
+	.AddAttribute("EcmpSeed",
+			"Seed of the ECMP hash, mixed with the switch's own node id: another value draws other "
+			"ports for every flow, at every switch. 0 = the node id alone, the hash from before "
+			"this attribute. Flows with a flow-forwarding rule only use it to pick among parallel "
+			"links to the rule's next hop.",
+			UintegerValue(0),
+			MakeUintegerAccessor(&SwitchNode::m_ecmpSalt),
+			MakeUintegerChecker<uint32_t>())
 	.AddAttribute("DebugDropMcastFlowId",
 			"Debug: drop one copy (on the last port of its replicate rule) of the first multicast "
 			"packet with this flow id and DebugDropMcastSeq, once per run. 4294967295 = off.",
@@ -116,7 +124,8 @@ uint32_t SwitchNode::FlowHash(const CustomHeader &ch) const {
 	else if (ch.l3Prot == 0xFC || ch.l3Prot == 0xFD)
 		buf.u32[2] = ch.ack.sport | ((uint32_t)ch.ack.dport << 16);
 
-	return EcmpHash(buf.u8, 12, m_ecmpSeed);
+	// 7919: more nodes than any topology here has, so no two (switch, EcmpSeed) pairs share a seed.
+	return EcmpHash(buf.u8, 12, m_ecmpSeed + 7919 * m_ecmpSalt);
 }
 
 int SwitchNode::GetOutDev(Ptr<const Packet> p, CustomHeader &ch){

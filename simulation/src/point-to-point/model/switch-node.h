@@ -19,6 +19,7 @@ class SwitchNode : public Node{
 	static const uint32_t pCnt = 1025;	// Number of ports used
 	static const uint32_t qCnt = 8;	// Number of queues/priorities used
 	uint32_t m_ecmpSeed;
+	uint32_t m_ecmpSalt;	// the EcmpSeed attribute: the run's seed, shared by all switches
 	std::unordered_map<uint32_t, std::vector<int> > m_rtTable; // map from ip address (u32) to possible ECMP port (index of dev)
 	std::set<uint32_t> active_ports;	// record active ports in switch
 

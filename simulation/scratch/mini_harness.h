@@ -352,6 +352,7 @@ struct Options {
     uint32_t switchBufferMB = 12;   // SwitchMmu::BufferBytes, PFC headroom included
     uint32_t connWindowBytes = 0;   // CollectivesApplication::ConnWindowBytes; 0 = per-lane BDP
     bool exactTiming = false;       // QbbNetDevice::ExactTxTime and RdmaHw::ExactPacing
+    uint32_t ecmpSeed = 0;          // SwitchNode::EcmpSeed, also applied by Validate()
     // Switches forward credits ahead of data, over RDMA and UET alike (CollectivesApplication's
     // CreditHighPrio). 0 is the model before 2026-12-14: credits in the data's class.
     bool creditHighPrio = true;
@@ -399,6 +400,7 @@ struct Options {
         cmd.AddValue("protoChunkBytes", "Pipelining granularity in bytes; 0 disables pipelining", protoChunkBytes);
         cmd.AddValue("sendOverheadNs", "Per-message send overhead in ns: each message reaches the NIC this long after its send is posted (concurrently for messages posted together; ACKs never pay it). Negative = the scratch's derived value, where it has one", sendOverheadNs);
         cmd.AddValue("switchBufferMB", "RDMA: packet buffer of a switch, PFC headroom included", switchBufferMB);
+        cmd.AddValue("ecmpSeed", "Seed of the switches' ECMP hash, over RDMA and UET alike: another value draws other paths for hash-routed flows (0 = the hash of runs from before this option)", ecmpSeed);
         cmd.AddValue("connWindowBytes", "RDMA: unacknowledged bytes per connection between servers, over all its lanes together (0 = the path's bandwidth-delay product on each)", connWindowBytes);
         cmd.AddValue("exactTiming", "Carry sub-nanosecond remainders of transmission times and pacing gaps over to the next packet, so that links and paced flows run at their nominal rate", exactTiming);
         cmd.AddValue("sendCredits", "Ops a connection lane may have outstanding until its receiver consumes them (MSCCL's FIFO: 2); 0 = no such limit", sendCredits);
@@ -459,6 +461,8 @@ struct Options {
         if (switchBufferMB < 1 || switchBufferMB > 4095)
             NS_FATAL_ERROR("--switchBufferMB=" << switchBufferMB << ": expected 1 to 4095.");
         Config::SetDefault("ns3::SwitchMmu::BufferBytes", UintegerValue(switchBufferMB << 20));
+        // Only when asked for, so that an NS_ATTRIBUTE_DEFAULT still reaches a run without the flag.
+        if (ecmpSeed) Config::SetDefault("ns3::SwitchNode::EcmpSeed", UintegerValue(ecmpSeed));
         Config::SetDefault("ns3::QbbNetDevice::ExactTxTime", BooleanValue(exactTiming));
         Config::SetDefault("ns3::RdmaHw::ExactPacing", BooleanValue(exactTiming));
     }
@@ -830,6 +834,7 @@ static int Run(const Options& opt, NodeContainer gpunodes, NodeContainer regswtc
         std::cout << "Network flow ids: " << (opt.flowId ? "on (custom headers + per-flow switch forwarding)"
                                                          : "off (no header on the wire, plain ECMP)") << std::endl;
     }
+    if (opt.ecmpSeed) std::cout << "ECMP hash seed: " << opt.ecmpSeed << std::endl;
     std::cout << "Network deps (netdepid/netdeps): " << (opt.netDeps ? "honored" : "skipped") << std::endl;
     std::cout << "Remote deps (remotedep/remotenotify): " << (opt.remoteDeps ? "honored" : "skipped") << std::endl;
     if (opt.nvlinkDeps) std::cout << "NVLink deps (nvdepid/nvdeps): honored" << std::endl;
