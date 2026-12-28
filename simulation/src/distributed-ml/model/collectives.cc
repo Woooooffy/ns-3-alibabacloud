@@ -521,7 +521,7 @@ namespace ns3 {
 	}
 
 	// Whether what `sender` sends to GPU `peer` on NIC `nic` leaves its host. It stays if the NIC leads
-	// to an NVSwitch that the peer is on too. An NVSwitchNode alone does not settle it: it can also be
+	// to the peer itself or to an NVSwitch that the peer is on too. An NVSwitchNode alone does not settle it: it can also be
 	// the root complex a GPU reaches its network NIC through (mini_2gpu_1nic).
 	static bool LeavesHost(Ptr<CollectivesApplication> sender, int16_t peer, uint32_t nic){
 		auto farEnd = [](Ptr<NetDevice> dev) -> Ptr<Node> {
@@ -532,6 +532,7 @@ namespace ns3 {
 		Ptr<Node> peerNode = NodeList::GetNode(static_cast<uint32_t>(peer));
 		Ptr<Node> hop = farEnd(sender->GetRdmaDriver()->m_rdma->m_nic[nic].dev);
 		if (DynamicCast<SwitchNode>(hop)) return true;
+		if (hop == peerNode) return false; // a direct GPU-GPU link
 		for (uint32_t i = 0; i < hop->GetNDevices(); ++i)
 			if (farEnd(hop->GetDevice(i)) == peerNode) return false;
 		return true;
