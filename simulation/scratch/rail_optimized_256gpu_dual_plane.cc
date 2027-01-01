@@ -18,6 +18,11 @@
 // correctness check, congestion monitoring) follows dual_plane_hetero.cc. Regenerate the
 // topology body from the DSL rather than editing the link list here by hand.
 //
+// NVLink: 900GBps per GPU each way (NVLink 5, 1.8 TB/s counting both). That .topo and this program said
+// 1800 each way; here corrected by hand on 2026-12-28, for the schedules solved without the spine tier at
+// 900 (experiments topologies/rail_optimized_256gpu_dual_plane_nospine.topo: this fabric's first 296
+// nodes). Every earlier rail256 result ran on 1800; don't mix the two.
+//
 // Inputs follow the "rail_optimized_256gpu_dual_plane_<coll>[_no_rate].xml" /
 // "rail_optimized_256gpu_dual_plane_<coll>.json" naming.
 
@@ -187,9 +192,10 @@ int main(int argc, char *argv[]) {
     // integer division truncates at the simulator's resolution (ns-3 default: nanoseconds).
     // A link fast enough that a packet serializes in single-digit ns is therefore modelled
     // FAST. For the 4152-byte full-MTU wire packet here (4096 MTU + 56 B header):
-    //     NVLink 1800GBps: 2.3067 ns -> 2 ns  => 2076 GBps, +15.33% overspeed
+    //     NVLink  900GBps: 4.6133 ns -> 4 ns  => 1038 GBps, +15.33% overspeed
     //     fabric  400Gbps: 83.040 ns -> 83 ns =>  400.2 Gbps, +0.05%
-    // Not hypothetical: the per-NIC trace reports nvlink ports pinned at exactly
+    // Not hypothetical (measured at 1800GBps, this file's NVLink until 2026-12-28, as are the figures
+    // below): the per-NIC trace reports nvlink ports pinned at exactly
     // 4152000 B / 2000 ns = 16608 Gbps, above the 14400 Gbps line rate. It is why
     // check_congestion.py's "NVLink aggregate peak" can exceed 96 x 14.4 Tbps -- do not read
     // that number as a real utilization.
@@ -383,7 +389,7 @@ int main(int argc, char *argv[]) {
     QbbHelper link_helper0;
     link_helper0.SetDeviceAttribute("Mtu", UintegerValue(4096));
     link_helper0.SetChannelAttribute("Delay", StringValue("700ns"));
-    link_helper0.SetDeviceAttribute("DataRate", StringValue("1800GBps"));
+    link_helper0.SetDeviceAttribute("DataRate", StringValue("900GBps"));
 
     QbbHelper link_helper1;
     link_helper1.SetDeviceAttribute("Mtu", UintegerValue(4096));
