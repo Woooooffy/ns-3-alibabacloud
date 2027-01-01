@@ -251,8 +251,8 @@ namespace ns3
 
 	// Post-parse validation of one GPU's network dependences (see mscclTransfer::netDepBid).
 	// Every reference must name a real step of a real threadblock on this same GPU, and that
-	// step must be one that actually puts bytes on the wire -- a dependence on a step that
-	// never produces a network completion would park the waiter forever.
+	// step must be a transfer: a send, which ends with its network completion, or a receive,
+	// which ends when its bytes land (netDepOnRecv). A local copy or reduction paces nothing.
 	//
 	// netdeps is a step in the runtime's GLOBAL numbering, the one depid/deps and the published
 	// flags use (CollectivesApplication::TryScheduleNextStep / StepCompletionCallback): every XML
@@ -285,8 +285,9 @@ namespace ns3
 		// 1000-step threadblock can be the target of a thousand dependences.
 		std::vector<std::vector<int16_t>> globalSteps(algo->nBlocks);
 		std::vector<bool> haveGlobalSteps(algo->nBlocks, false);
-		// Whether (depBid, depStep) names a send of this GPU; says what is wrong if not.
-		auto namesSend = [&](int bid, uint16_t sid, const char* what, int16_t depBid, int16_t depStep){
+		// Whether (depBid, depStep) names a send of this GPU, or a receive if `onRecv` is given,
+		// which then says which of the two it is; says what is wrong if not.
+		auto namesSend = [&](int bid, uint16_t sid, const char* what, int16_t depBid, int16_t depStep, bool* onRecv){
 			if (depBid < 0 || depBid >= algo->nBlocks){
 				NS_LOG_WARN("MSCCL: tb " << bid << " step " << sid << " on GPU (" << gpuId
 					<< ") has " << what << " on threadblock " << depBid
@@ -306,27 +307,28 @@ namespace ns3
 					<< " (counting the nop and fused re steps folded into them).");
 				return false;
 			}
-			// Only send-bearing ops signal network completion (MscclChannel::OnRdmaSendComplete).
+			// Only send-bearing ops signal network completion (MscclChannel::OnRdmaSendComplete);
+			// a step that receives and sends counts as a send.
 			uint8_t t = dep->transfers[depSid].type;
 			const bool sends = (t == MSCCL_SEND || t == MSCCL_RECV_COPY_SEND
 				|| t == MSCCL_RECV_REDUCE_SEND || t == MSCCL_RECV_REDUCE_COPY_SEND);
-			if (!sends){
-				NS_LOG_WARN("MSCCL: tb " << bid << " step " << sid << " on GPU (" << gpuId
-					<< ") has " << what << " on tb " << depBid << " step " << depStep
-					<< ", which is not a send (type " << (int) t
-					<< ") and therefore never completes on the wire.");
-			}
-			return sends;
+			const bool receives = (t == MSCCL_RECV || t == MSCCL_RECV_REDUCE_COPY);
+			if (onRecv) *onRecv = receives;
+			if (sends || (onRecv && receives)) return true;
+			NS_LOG_WARN("MSCCL: tb " << bid << " step " << sid << " on GPU (" << gpuId
+				<< ") has " << what << " on tb " << depBid << " step " << depStep
+				<< ", which is not a send" << (onRecv ? " or a receive" : "") << " (type " << (int) t << ").");
+			return false;
 		};
 		for (int bid = 0; bid < algo->nBlocks; ++bid){
 			struct mscclThreadBlock* tb = &algo->mscclTBs[bid];
 			for (uint16_t sid = 0; sid < tb->nsteps; ++sid){
 				struct mscclTransfer* tran = &tb->transfers[sid];
 				if (tran->netDepBid != MSCCL_NETDEP_NONE
-					&& !namesSend(bid, sid, "a network dependence", tran->netDepBid, tran->netDepStep))
+					&& !namesSend(bid, sid, "a network dependence", tran->netDepBid, tran->netDepStep, &tran->netDepOnRecv))
 					return AlgoParseResult::INVALID_USE_ERROR;
 				if (tran->nvDepBid != MSCCL_NVDEP_NONE
-					&& !namesSend(bid, sid, "an NVLink ordering gate", tran->nvDepBid, tran->nvDepStep))
+					&& !namesSend(bid, sid, "an NVLink ordering gate", tran->nvDepBid, tran->nvDepStep, nullptr))
 					return AlgoParseResult::INVALID_USE_ERROR;
 			}
 		}
@@ -1148,6 +1150,7 @@ namespace ns3
 						msccltran->netWait = netWait;
 						msccltran->netDepBid = netDepBid;
 						msccltran->netDepStep = netDepStep;
+						msccltran->netDepOnRecv = false;	// ValidateSendGates
 						msccltran->nvDepBid = nvDepBid;
 						msccltran->nvDepStep = nvDepStep;
 						msccltran->remoteDepRank = remoteDepRank;

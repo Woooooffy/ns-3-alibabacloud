@@ -1543,7 +1543,8 @@ namespace ns3 {
 				.AddAttribute(
 					"HonorNetDeps",
 					"Honor the XML netdepid/netdeps network dependences: hold a step until the "
-					"named step of the named threadblock has physically drained onto the wire. "
+					"named step of the named threadblock has physically drained onto the wire, or, "
+					"if it is a receive, until its bytes have landed. "
 					"These are what pace a time-indexed (TE-CCL) solve -- with them off, every "
 					"send whose buffer is ready fires immediately and a congestion-free schedule "
 					"is released as one burst. Also covers recv-sourced epoch-pacing gates, which "
@@ -2056,13 +2057,16 @@ namespace ns3 {
 			// step within this threadblock's own iteration, and COMPUTE_FLAG orders (iter, step)
 			// lexicographically so a producer already in a later iteration satisfies it for free.
 			int64_t needFlag = COMPUTE_FLAG(m_currWorkId, tbState->iter, tran->netDepStep);
-			if (needFlag > netDepTB->netFlag){
+			// A receive has no network completion of its own here: it is over when its bytes have
+			// landed, which is when its step flag moves, the flag a depid waits on.
+			const int64_t haveFlag = tran->netDepOnRecv ? netDepTB->flag : netDepTB->netFlag;
+			if (needFlag > haveFlag){
 				NS_LOG_DEBUG("GPU " << nodeId << " TB=" << (int)bid << " sid=" << sid
 					<< " BLOCKED on network completion of TB=" << (int)tran->netDepBid
 					<< " step=" << tran->netDepStep
-					<< " needFlag=" << needFlag << " netFlag=" << netDepTB->netFlag
+					<< " needFlag=" << needFlag << " haveFlag=" << haveFlag
 					<< " t=" << Simulator::Now().GetNanoSeconds());
-				netDepTB->netTryReschedule.insert(bid);
+				(tran->netDepOnRecv ? netDepTB->tryReschedule : netDepTB->netTryReschedule).insert(bid);
 				return;
 			}
 		}

@@ -144,8 +144,9 @@ struct mscclTransfer {
   int16_t netGate;
   int16_t netWait;
   // Network dependence (XML "netdepid"/"netdeps"): this op may not start until step
-  // `netDepStep` of threadblock `netDepBid` -- on this same GPU -- has physically drained onto
-  // the wire, i.e. its RDMA message completed on the qp. Both -1 when unused.
+  // `netDepStep` of threadblock `netDepBid` -- on this same GPU -- is over: for a send, its bytes
+  // have physically drained onto the wire, i.e. its RDMA message completed on the qp; for a step
+  // that only receives (netDepOnRecv), they have landed. Both -1 when unused.
   //
   // This is the *wire* counterpart of depid/deps, which express buffer readiness: a send step
   // "completes" for depid purposes the moment it is posted to the transport, long before its
@@ -155,6 +156,9 @@ struct mscclTransfer {
   // an unthrottled release of every flow at once.
   int16_t netDepBid;
   int16_t netDepStep;
+  // The step named is a receive, so the gate opens with its completion flag rather than with a
+  // network completion. Set by the parser's validation, once every step's type is known.
+  bool netDepOnRecv;
   // NVLink ordering gate (XML "nvdepid"/"nvdeps"): this send may not start until step `nvDepStep`
   // of threadblock `nvDepBid`, a send of this same GPU, has completed. Both -1 when unused. It is
   // checked against the ordinary step flag, as depid is, because a send step to an NVLink peer ends
