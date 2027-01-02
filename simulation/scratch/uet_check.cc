@@ -8,6 +8,7 @@
 //   --case=ring     160 messages, each sent when ns-3 sees the previous one complete; must match
 //                   exactly with --ps=1, and closely at ns-3's usual 1 ns resolution
 //   --case=stress   random overlapping messages; checks order, contents and the runtime's limits
+//   --case=slow-to-fast, and others in MixedSpeeds: a few flows between NICs of 400 and 800 Gbps
 //   --case=control  small messages across congestion, with --prioritised ahead of data at switches
 
 #include "uet_workloads.h"
@@ -41,7 +42,7 @@ main(int argc, char* argv[])
     cmd.AddValue("seed", "stress, random: which random traffic", seed);
     cmd.AddValue("credits", "stress: receiver credits per connection (0 = off)", credits);
     cmd.AddValue("maxInFlight", "stress: messages in flight per connection (0 = no limit)", maxInFlight);
-    cmd.AddValue("fabric", "mini | bundled | threetier | dualmini | dual | pod | uneven (incast, ring and control want mini, nextpod pod)", fabric);
+    cmd.AddValue("fabric", "mini | bundled | threetier | dualmini | dual | pod | uneven | mixed | mixedleaf (incast, ring and control want mini, nextpod pod)", fabric);
     cmd.AddValue("prioritised", "control: switches forward the messages ahead of data", prioritised);
     cmd.AddValue("ps", "Run ns-3 at 1 ps resolution instead of 1 ns", ps);
     cmd.Parse(argc, argv);
@@ -85,9 +86,10 @@ main(int argc, char* argv[])
     {
         work = std::make_unique<uetcheck::Stress>(seed, credits, maxInFlight);
     }
-    else
+    else if (!(work = uetcheck::MixedSpeeds::Make(which)))
     {
-        std::cerr << "Unknown --case=" << which << " (expected incast|random|ring|stress|control)\n";
+        std::cerr << "Unknown --case=" << which
+                  << " (expected incast|random|ring|stress|control, or one of MixedSpeeds)\n";
         return 2;
     }
 

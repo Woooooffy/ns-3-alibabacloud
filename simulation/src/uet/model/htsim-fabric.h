@@ -47,14 +47,19 @@ class HtsimFabric
         return m_baseRtt;
     }
 
-    /** Of every host's link: FabricSpec::Check() allows only one speed. */
-    linkspeed_bps GetHostSpeed() const
+    /** Of each of host's ports: FabricSpec::Check() allows a host only one speed. */
+    linkspeed_bps GetHostSpeed(uint32_t host) const
     {
-        return m_hostBps;
+        return m_ports[host][0].bps;
+    }
+
+    linkspeed_bps GetFastestHostSpeed() const
+    {
+        return m_fastestHostBps;
     }
 
     /**
-     * Build the queues. Sizes are for a link as fast as a host's. A slower link gets its share of
+     * Build the queues. Sizes are for a link as fast as the fastest host's. A slower one gets its share of
      * them, as htsim does for a degraded one, so that a full queue drains in the same time.
      */
     void AddQueues(mem_b queue, mem_b ecnLow, mem_b ecnHigh);
@@ -111,7 +116,7 @@ class HtsimFabric
     std::vector<uint32_t> m_level;              // by node: links to the nearest host
     std::vector<std::unique_ptr<GraphSwitch>> m_switches;
     simtime_picosec m_baseRtt = 0;
-    linkspeed_bps m_hostBps = 0;
+    linkspeed_bps m_fastestHostBps = 0;
     std::vector<bool> m_prioritised; // by flow
 };
 

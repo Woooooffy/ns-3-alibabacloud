@@ -10,6 +10,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <numeric>
 #include <ostream>
 #include <random>
 #include <sstream>
@@ -135,7 +136,9 @@ Planes(const TestFabric& one, uint32_t planes)
 // mini: mini_2gpu_2nic.topo, 8 hosts, 2 leaves, 2 spines, 100 Gbps, 2:1.
 // bundled: two tiers with parallel cables. threetier: three, 2:1 between pods.
 // dualmini, dual: two planes of mini and of bundled.
-// The rest htsim cannot build. pod: pod_tapered_256gpu.topo, where both top switches join every
+// The rest htsim cannot build. mixed: 400 Gbps NICs (hosts 0-3) and 800 Gbps ones (4-7) on one switch,
+// like network N1 of hetero case 1b. mixedleaf: a leaf for each and a spine, like N2.
+// pod: pod_tapered_256gpu.topo, where both top switches join every
 // spine of every pod, 8:1 between pods. uneven: nothing about it is symmetric.
 inline TestFabric
 MakeFabric(const std::string& name)
@@ -161,6 +164,22 @@ MakeFabric(const std::string& name)
         return Planes(MakeFabric("bundled"), 2);
     }
     TestFabric t;
+    if (name == "mixed" || name == "mixedleaf")
+    {
+        const bool leaves = name == "mixedleaf"; // switches 8 and 9, and 10 joins them
+        t.spec.hosts = 8;
+        t.spec.switches = leaves ? 3 : 1;
+        for (uint32_t h = 0; h < 8; ++h)
+        {
+            const uint32_t side = h / 4;
+            const uint64_t bps = (side ? 800 : 400) * 1000000000ull;
+            t.spec.links.push_back({h, 8 + (leaves ? side : 0), bps, 700000});
+            if (leaves)
+            {
+                t.spec.links.push_back({8 + side, 10, bps, 700000}); // as many cables as NICs
+            }
+        }
+    }
     if (name == "pod")
     {
         // The tree without its top tier, and then that tier: 2 switches with a cable to all 16 spines.
@@ -309,6 +328,97 @@ class Flows : public Workload
     uint32_t m_hosts;
     Pairs m_flows;
     uint32_t m_bytes;
+    size_t m_done = 0;
+};
+
+// 32 MiB flows between NICs of different speeds (--fabric=mixed or mixedleaf), alone or sharing a link:
+// whether they fill the slowest link on their way while all of them are active, and how they share it.
+class MixedSpeeds : public Workload
+{
+  public:
+    // gbps: of the link they share. alone: nothing may be trimmed, as one window fits into one queue.
+    MixedSpeeds(std::vector<std::pair<uint32_t, uint32_t>> flows, uint32_t gbps, bool alone = false)
+        : m_pairs(std::move(flows)),
+          m_gbps(gbps),
+          m_alone(alone)
+    {
+    }
+
+    // null if there is no such case
+    static std::unique_ptr<MixedSpeeds> Make(const std::string& name)
+    {
+        using M = MixedSpeeds;
+        return name == "fast-to-slow"  ? std::make_unique<M>(Pairs{{4, 0}}, 400, true)
+               : name == "slow-to-fast" ? std::make_unique<M>(Pairs{{0, 4}}, 400, true)
+               : name == "fast-to-fast" ? std::make_unique<M>(Pairs{{4, 5}}, 800, true)
+               : name == "slow-to-slow" ? std::make_unique<M>(Pairs{{0, 1}}, 400, true)
+               : name == "slow-fill-fast" ? std::make_unique<M>(Pairs{{0, 4}, {1, 4}}, 800)
+               : name == "both-to-slow" ? std::make_unique<M>(Pairs{{4, 0}, {1, 0}}, 400)
+               : name == "both-to-fast" ? std::make_unique<M>(Pairs{{0, 4}, {5, 4}}, 800)
+               : name == "slow-incast"  ? std::make_unique<M>(Pairs{{1, 0}, {2, 0}, {3, 0}}, 400)
+                                        : nullptr;
+    }
+
+    void Start(UetNetwork& net, HostClock& clock) override
+    {
+        m_net = &net;
+        m_arrived.assign(m_pairs.size(), 0);
+        for (size_t i = 0; i < m_pairs.size(); ++i)
+        {
+            // Until the first flow has arrived: what is left of a slow one cannot fill a fast link.
+            net.Connect(m_pairs[i].first,
+                        m_pairs[i].second,
+                        [this, i, &clock](const uint8_t*, uint32_t bytes) {
+                            if (m_endPs == 0 && (m_arrived[i] += bytes) == BYTES)
+                            {
+                                m_endPs = clock.NowPs();
+                            }
+                        })
+                ->Send(BYTES, nullptr, [this] { ++m_done; });
+        }
+    }
+
+    std::string Verdict() const override
+    {
+        if (m_done != m_pairs.size())
+        {
+            return std::to_string(m_done) + " flows completed";
+        }
+        // Headers take 1.5%, and the first round trip a little.
+        const double share = Gbps(std::accumulate(m_arrived.begin(), m_arrived.end(), 0ull)) / m_gbps;
+        if (share < 0.95 || share > 1)
+        {
+            return "filled " + std::to_string(share) + " of the link";
+        }
+        return m_alone && m_net->GetStats().nacks ? "a flow alone had packets trimmed" : "";
+    }
+
+    std::string Note() const override
+    {
+        std::ostringstream s;
+        s << "; Gbps of each flow until one ended";
+        for (uint64_t bytes : m_arrived)
+        {
+            s << " " << Gbps(bytes);
+        }
+        return s.str();
+    }
+
+  private:
+    using Pairs = std::vector<std::pair<uint32_t, uint32_t>>;
+    static constexpr uint32_t BYTES = 32u << 20;
+
+    double Gbps(uint64_t bytes) const
+    {
+        return bytes * 8.0 / (m_endPs / 1000.0);
+    }
+
+    Pairs m_pairs;
+    uint32_t m_gbps;
+    bool m_alone;
+    UetNetwork* m_net = nullptr;
+    std::vector<uint64_t> m_arrived; // bytes
+    uint64_t m_endPs = 0;
     size_t m_done = 0;
 };
 

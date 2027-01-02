@@ -59,7 +59,7 @@ FabricSpec::Check() const
     std::ostringstream why;
     const uint32_t nodes = hosts + switches;
     std::vector<uint32_t> cables(nodes, 0);
-    uint64_t hostBps = 0;
+    std::vector<uint64_t> hostBps(hosts, 0);
     if (hosts < 2 || switches == 0)
     {
         why << "it has " << hosts << " hosts and " << switches << " switches";
@@ -82,13 +82,14 @@ FabricSpec::Check() const
         ++cables[l.b];
         if (l.a < hosts || l.b < hosts)
         {
-            if (hostBps != 0 && l.bps != hostBps)
+            const uint32_t h = std::min(l.a, l.b);
+            if (hostBps[h] != 0 && l.bps != hostBps[h])
             {
-                why << "hosts' links run at " << hostBps / 1e9 << " and " << l.bps / 1e9
-                    << " Gbps; congestion control is set up for one speed";
+                why << "host " << h << " has ports at " << hostBps[h] / 1e9 << " and " << l.bps / 1e9
+                    << " Gbps; htsim's NIC has one speed for all its ports";
                 return why.str();
             }
-            hostBps = l.bps;
+            hostBps[h] = l.bps;
         }
     }
     for (uint32_t h = 0; h < hosts; ++h)
@@ -217,7 +218,6 @@ class UetNetwork::Impl
     HtsimState m_state;
     HostClock& m_clock;
     EventList& m_events;
-    linkspeed_bps m_linkspeed = 0;
     uint32_t m_paths;
     std::unique_ptr<HtsimFabric> m_fabric;
     std::vector<std::unique_ptr<UecNIC>> m_nics;
@@ -392,14 +392,13 @@ UetNetwork::Impl::Conn::Conn(Impl& net,
     m_pdc = std::make_unique<TrackedPdc>(net, m_src.get(), *this);
     // Sender-based congestion control only: the pull pacer each sink gets here stays idle.
     m_sink = std::make_unique<UecSink>(nullptr,
-                                       net.m_linkspeed,
+                                       net.m_fabric->GetHostSpeed(dst),
                                        1.1,
                                        UecBasePacket::unquantize(UecSink::_credit_per_pull),
                                        net.m_events,
                                        *net.m_nics[dst],
                                        ports);
     m_sink->setFlowId(flow);
-    m_src->initNscc(0, net.m_fabric->GetBaseRtt());
     m_src->setDst(dst);
     m_src->setName("Uec_" + std::to_string(src) + "_" + std::to_string(dst));
     m_sink->setSrc(src);
@@ -413,6 +412,9 @@ UetNetwork::Impl::Conn::Conn(Impl& net,
         net.m_fabric->AddFlow(src, p, flow, m_src->getPort(p));
         net.m_fabric->AddFlow(dst, p, flow, m_sink->getPort(p));
     }
+    // htsim_uec does this before connecting the ports. Here it needs the receiver's NIC (fix 3 in
+    // CMakeLists.txt), and it draws no random numbers.
+    m_src->initNscc(0, net.m_fabric->GetBaseRtt());
 }
 
 void
@@ -539,21 +541,24 @@ UetNetwork::Impl::Configure(const Config& config)
     m_events.setEndtime(0); // none: the host decides when the simulation is over
 
     m_fabric = std::make_unique<HtsimFabric>(config.fabric, m_events);
-    m_linkspeed = m_fabric->GetHostSpeed();
+    // The fastest NIC's. Connections and ports that are slower scale what follows down.
+    const linkspeed_bps linkspeed = m_fabric->GetFastestHostSpeed();
     const simtime_picosec rtt = m_fabric->GetBaseRtt();
 
     // calculate_bdp_pkt
     const uint32_t bdpPkts =
-        ceil((timeAsSec(rtt) * (m_linkspeed / 8)) / (double)Packet::data_packet_size());
+        ceil((timeAsSec(rtt) * (linkspeed / 8)) / (double)Packet::data_packet_size());
 
     const mem_b queue = memFromPkt(bdpPkts); // one bandwidth-delay product, the trimming default
-    UecSrc::_min_rto = timeFromUs(15 + queue * 6.0 * 8 * 1000000 / m_linkspeed);
+    UecSrc::_min_rto = timeFromUs(15 + queue * 6.0 * 8 * 1000000 / linkspeed);
     m_fabric->AddQueues(queue, memFromPkt(ceil(bdpPkts * 0.2)), memFromPkt(ceil(bdpPkts * 0.8)));
-    UecSrc::initNsccParams(rtt, m_linkspeed, 0, -1, true);
+    UecSrc::initNsccParams(rtt, linkspeed, 0, -1, true);
     for (uint32_t h = 0; h < config.fabric.hosts; ++h)
     {
-        m_nics.push_back(
-            std::make_unique<UecNIC>(h, m_events, m_linkspeed, m_fabric->GetPortsPerHost()));
+        m_nics.push_back(std::make_unique<UecNIC>(h,
+                                                  m_events,
+                                                  m_fabric->GetHostSpeed(h),
+                                                  m_fabric->GetPortsPerHost()));
     }
 }
 

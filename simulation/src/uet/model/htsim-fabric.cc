@@ -192,7 +192,10 @@ HtsimFabric::HtsimFabric(const FabricSpec& spec, EventList& events)
             return x.to < y.to;
         });
     }
-    m_hostBps = m_ports[0][0].bps;
+    for (uint32_t host = 0; host < m_hosts; ++host)
+    {
+        m_fastestHostBps = std::max(m_fastestHostBps, GetHostSpeed(host));
+    }
 
     m_level.assign(m_ports.size(), UNREACHED);
     m_hops.assign(m_hosts, std::vector<uint32_t>(m_ports.size(), UNREACHED));
@@ -246,9 +249,9 @@ HtsimFabric::AddQueues(mem_b queue, mem_b ecnLow, mem_b ecnHigh)
                 mem_b size = queue;
                 mem_b low = ecnLow;
                 mem_b high = ecnHigh;
-                if (p.bps < m_hostBps)
+                if (p.bps < m_fastestHostBps)
                 {
-                    const double share = static_cast<double>(p.bps) / m_hostBps;
+                    const double share = static_cast<double>(p.bps) / m_fastestHostBps;
                     size *= share;
                     low *= share;
                     high *= share;

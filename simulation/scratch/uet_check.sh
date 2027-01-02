@@ -103,11 +103,20 @@ compare ring near
 "$bin" --case=control || failed=1
 "$bin" --case=control --prioritised=1 || failed=1
 
+# NICs of 400 and 800 Gbps, which htsim_uec cannot build either.
+for fabric in mixed mixedleaf; do
+    for case in fast-to-slow slow-to-fast fast-to-fast slow-to-slow slow-fill-fast both-to-slow \
+                both-to-fast slow-incast; do
+        "$bin" --case=$case --fabric=$fabric || failed=1
+    done
+    for seed in 1 2; do "$bin" --case=random --fabric=$fabric --seed=$seed || failed=1; done
+done
+
 for limits in "--credits=0 --maxInFlight=0" "--credits=2 --maxInFlight=8" \
               "--credits=1 --maxInFlight=1" "--credits=0 --maxInFlight=3"; do
     for seed in 1 2 3 4; do
         # shellcheck disable=SC2086 # $limits is several options
-        for fabric in mini uneven dualmini; do
+        for fabric in mini uneven dualmini mixedleaf; do
             "$bin" --case=stress --seed=$seed $limits --fabric=$fabric || failed=1
         done
     done

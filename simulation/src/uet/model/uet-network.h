@@ -9,7 +9,7 @@
 
 /**
  * Ultra Ethernet Transport (UET) fabric, simulated by the UEC's own uet-htsim
- * (third_party/uet-htsim, with one fix: see README.md).
+ * (third_party/uet-htsim, with three fixes: see README.md).
  *
  * htsim has its own event list and picosecond clock. UetNetwork slaves both to a host simulator
  * through HostClock: it asks to be woken at htsim's next event time, runs htsim up to the host's
@@ -60,7 +60,8 @@ struct FabricSpec
     };
 
     /**
-     * NICs, all with the same number of ports: one link is one port. Several are for a network of
+     * NICs, all with the same number of ports: one link is one port. NICs may differ in speed, the
+     * ports of one NIC may not. Several ports are for a network of
      * several planes, with a port on each. A connection then sprays its packets over all of them
      * (UE spec 1.1, 3.6.16.6.1), so every plane must join its two ends.
      */

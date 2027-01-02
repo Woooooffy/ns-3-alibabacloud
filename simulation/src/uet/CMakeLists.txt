@@ -55,7 +55,7 @@ foreach(file ${htsim_files})
   list(APPEND htsim_sources ${htsim}/${file})
 endforeach()
 
-# Two fixes to the transport, in a copy: the submodule stays as it is. Each text must occur in
+# Three fixes to the transport, in a copy: the submodule stays as it is. Each text must occur in
 # uec.cpp, or the configure step stops.
 file(READ ${htsim}/uec.cpp uec_source)
 function(uec_fix where from to)
@@ -102,6 +102,52 @@ uec_fix(
         update_delay(raw_rtt, false, true);]=]
   [=[if(nack_ts_valid && raw_rtt >= _base_rtt) {
         update_delay(raw_rtt, false, true);]=]
+)
+# 3. NICs of different speeds. NSCC's window and gains follow the bandwidth-delay product of a
+# connection, at the speed of the slower of its two NICs (UE spec 1.1, 3.6.13.3). htsim takes the
+# sender's NIC for the window, and for the gains one speed that all connections share. So the window
+# takes the slower NIC here, and each gain, all of which are proportional to the product, is multiplied
+# by this connection's share of the shared one. The share is exactly 1 where all NICs are alike. The
+# window keeps the slower NIC when a shorter round trip is measured: max_wnd is "the scaled version of
+# MaxWnd based on measured RTT" (table 3-98), although the pseudocode of update_base_rtt has the
+# sender's speed. initNscc must now come after connectPort, which is where a source meets its sink.
+set(slower_nic "std::min(_nic.linkspeed(), _sink->getNIC()->linkspeed())")
+set(bdp_share "((double)_base_bdp / _network_bdp)")
+uec_fix(
+  UecSrc::initNscc
+  "void UecSrc::initNscc(mem_b cwnd, simtime_picosec peer_rtt) {
+    _base_rtt = peer_rtt;
+    _base_bdp = timeAsSec(_base_rtt)*(_nic.linkspeed()/8);"
+  "void UecSrc::initNscc(mem_b cwnd, simtime_picosec peer_rtt) {
+    _base_rtt = peer_rtt;
+    _base_bdp = timeAsSec(_base_rtt)*(${slower_nic}/8);"
+)
+uec_fix(
+  UecSrc::update_base_rtt
+  "_bdp = timeAsUs(raw_rtt) * _nic.linkspeed() / 8000000;"
+  "_bdp = timeAsUs(raw_rtt) * ${slower_nic} / 8000000;"
+)
+uec_fix(
+  UecSrc::fair_increase "_inc_bytes += _fi * newly_acked_bytes;"
+  "_inc_bytes += _fi * ${bdp_share} * newly_acked_bytes;"
+)
+uec_fix(
+  UecSrc::proportional_increase "_inc_bytes += _alpha * newly_acked_bytes"
+  "_inc_bytes += _alpha * ${bdp_share} * newly_acked_bytes"
+)
+uec_fix(
+  UecSrc::fast_increase "_cwnd += newly_acked_bytes * _fi_scale;"
+  "_cwnd += newly_acked_bytes * (_fi_scale * ${bdp_share});"
+)
+uec_fix(
+  UecSrc::fulfill_adjustment
+  "_cwnd += _eta;
+        _nscc_overall_stats.inc_eta_bytes += _eta;
+        _nscc_fulfill_stats.inc_eta_bytes += _eta;"
+  "const double eta = _eta * ${bdp_share};
+        _cwnd += eta;
+        _nscc_overall_stats.inc_eta_bytes += eta;
+        _nscc_fulfill_stats.inc_eta_bytes += eta;"
 )
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/uec.cpp.new "${uec_source}")
 configure_file(

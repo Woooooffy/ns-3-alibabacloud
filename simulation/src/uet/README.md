@@ -2,7 +2,7 @@
 
 This module lets ns-3 code send messages over Ultra Ethernet Transport (UET). The transport and the
 switches are not ours: they are the Ultra Ethernet Consortium's own simulator,
-[uet-htsim](https://github.com/ultraethernet/uet-htsim), a submodule, with one fix (below). The module
+[uet-htsim](https://github.com/ultraethernet/uet-htsim), a submodule, with three fixes (below). The module
 adds what a collective runtime needs on top: persistent connections, in-order delivery, payloads,
 credits, and a clock shared with ns-3.
 
@@ -19,8 +19,8 @@ scratch/uet_check.sh    # ends with ALL PASSED
 ```
 
 `uet_check.sh` builds `htsim_uec` from the submodule in a temporary directory (without an assert that
-stops it on several planes, which it otherwise supports), so it needs `cmake`
-and `python3`. It makes these checks:
+stops it on several planes, which it otherwise supports, and with our second fix below), so it needs
+`cmake` and `python3`. It makes these checks:
 
 | Case | What it checks |
 |---|---|
@@ -30,8 +30,9 @@ and `python3`. It makes these checks:
 | `ring`, 1 ps clock | 160 messages, each sent when ns-3 sees the previous one complete. Must also match exactly. |
 | `ring`, 1 ns clock | The same at ns-3's normal resolution. The last finish must be within 0.5%. |
 | `collective` | NCCL's alltoall through the whole collective layer (`mini_2gpu_2nic --transport=uet`). Its 48 network flows must finish exactly as in `htsim_uec`. |
+| `fast-to-slow` and seven more, on `mixed`, `mixedleaf` | One to three flows between NICs of 400 and 800 Gbps. They must fill the slowest link on their way to 95%, and a flow alone must lose nothing. |
 | `control` | Small messages across a congested link, with and without priority. With it, none may wait behind a queue. |
-| `stress` | Random overlapping messages on 48 connections, on a regular, a lopsided and a two-plane network. Every byte must arrive once, intact and in order, and the credit and in-flight limits must hold. |
+| `stress` | Random overlapping messages on 48 connections, on a regular, a lopsided, a two-plane and a mixed-speed network. Every byte must arrive once, intact and in order, and the credit and in-flight limits must hold. |
 
 The numbers differ between Linux and macOS because the C library's random generator does. That is
 why the script compares against a program built on the same machine, not against stored numbers.
@@ -75,9 +76,9 @@ all of them, as the UE specification describes (3.6.16.6.1). There is no choice 
 | Switch multicast, in-switch reduction | The run stops with an error |
 | Switch queue, PFC and port traces, and the network side of `--nicBwInterval` | Empty. The report prints UET's own counters, and `--uetLog=1` keeps htsim's log |
 
-The run also stops, saying why, if NICs differ in their number of ports, if ports differ in speed,
-if a GPU reaches its NIC over a link slower than the NIC's ports (`testbed_3node`), or if the schedule
-joins two GPUs that have no path between them on every plane. It only warns where paths of equal length differ in
+The run also stops, saying why, if NICs differ in their number of ports, if the ports of one NIC
+differ in speed, if a GPU reaches its NIC over a link slower than the NIC's ports (`testbed_3node`), or
+if the schedule joins two GPUs that have no path between them on every plane. It only warns where paths of equal length differ in
 speed or delay: UET's congestion control is designed for equal ones.
 
 The result depends on the random choice of paths. At 1 MB per GPU, the seed alone moves it by as
@@ -147,14 +148,34 @@ Only one `UetNetwork` can be created per process, because htsim keeps its state 
 
 Not modelled: pinning a flow to a path, multicast, and in-network reduction.
 
-### The fix
+### NICs of different speeds
 
-`src/uet/CMakeLists.txt` compiles a copy of htsim's `uec.cpp` with one condition added, and leaves the
-submodule alone. When a packet times out, `UecSrc::rtxTimerExpired` queues it for retransmission, which
-may send it at once, and then asks the NIC for a port to send it on. With one port the NIC is busy by
-then. With several it can offer an idle one, and the original code aborts because nothing is queued any
-more. The condition matters only there, so no run that worked before changes. If the submodule moves and
-the line is gone, configuring stops.
+NICs may differ in speed, such as 400 Gbps hosts next to 800 Gbps ones. The ports of one NIC may not.
+The UE specification allows this and says how to set up NSCC for it (1.1, 3.6.13.3), but calls equal
+speeds the typical case, and `htsim_uec` has one speed for all. So there is nothing to compare these
+results with.
+
+| Setting | Follows |
+|---|---|
+| Window and gains of a connection | The slower of its two NICs: `BDP = min(sender.linkspeed, receiver.linkspeed) * config_base_rtt` |
+| The same once a shorter round trip is measured | Still the slower NIC. Table 3-98 calls `max_wnd` "the scaled version of MaxWnd based on measured RTT"; the pseudocode of `update_base_rtt` has the sender's speed, which is the same only where speeds are equal |
+| Queue and ECN thresholds of a switch port | The port's own speed, at most the fastest NIC's. The specification sizes them per pair of NICs (3.6.17), and a port can serve several kinds of pair, so this is our choice |
+| Base round trip and target delay | One value for the network to start with, as the specification has it |
+| Retransmission timeout | One value for the network, htsim's own |
+
+### The fixes
+
+`src/uet/CMakeLists.txt` compiles a copy of htsim's `uec.cpp` with three fixes, and leaves the submodule
+alone. None changes a run that worked before, except that the second drops wrong round-trip samples. If
+the submodule moves and a line they replace is gone, configuring stops.
+
+1. When a packet times out, `UecSrc::rtxTimerExpired` queues it for retransmission, which may send it at
+   once, and then asks the NIC for a port to send it on. With one port the NIC is busy by then. With
+   several it can offer an idle one, and the original code aborts because nothing is queued any more.
+2. `UecSrc::processNack` took a round-trip time from a NACK even if its packet had been sent more than
+   once, which could bring the base round trip down to 0. Now only a packet sent once counts.
+3. Window and gains follow the slower NIC of each connection, as above. Where all NICs are alike, every
+   number is the same as before.
 
 ## Inside the engine
 
