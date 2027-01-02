@@ -1,109 +1,149 @@
-# NS-3-ALIBABACLOUD
+# ns-3 for GPU collectives
 
-This repository contains an NS3-based network simulator that acts as a network backend for [SimAI](https://github.com/aliyun/SimAI).
+A packet-level simulator for collective communication on GPU clusters. It runs MSCCL-style schedules
+(one XML per algorithm, such as those TE-CCL writes) on a model of the cluster's GPUs, NVSwitches, NICs
+and switches. Traffic between servers goes over RDMA (RoCE) or Ultra Ethernet (UET).
 
-We have released a new dev branch [**dev/qp**](https://github.com/aliyun/ns-3-alibabacloud/tree/dev/qp) featuring the following enhancements (From maintainer [**@MXtremist**](https://github.com/MXtremist)):
-1. **QP Logic Support**: Enables creation and destruction of QPs based on actual RDMA logic, allowing multiple messages to be carried by a pair of QPs.
-2. **NIC CC Configuration**: Supports perIP or perQP settings for enhanced flexibility.
-3. **Optimized Scheduling Logic**: Adheres to the Max-Min principle, resolving issues of underutilization and unfairness in network resource allocation.
-4. **Decoupling of the CC Module**: For improved modularity and efficiency.
+This is a fork of [aliyun/ns-3-alibabacloud](https://github.com/aliyun/ns-3-alibabacloud), the ns-3
+network backend of [SimAI](https://github.com/aliyun/SimAI). The RDMA and switch models come from there.
+The collective layer, the UET transport and the topology generator are ours.
 
-## Key differences vs upstream ns-3 (focus: `simulation/src/point-to-point/model/`)
+## Where things are
 
-Compared to the original [ns-3](https://www.nsnam.org/), this repo extends the point-to-point module with a **datacenter / RDMA-oriented** end-to-end model. The main additions live in `simulation/src/point-to-point/model/` and include:
+| Path | What it is |
+|---|---|
+| [simulation/](simulation) | The ns-3 tree (3.36.1, with [UNISON](simulation/README.md)). Build and run from here. |
+| [simulation/src/distributed-ml/](simulation/src/distributed-ml) | **Collective layer**: the application that runs a schedule on each GPU |
+| [simulation/src/uet/](simulation/src/uet) | **UET wrapper**: runs the Ultra Ethernet Consortium's simulator inside ns-3 |
+| [simulation/third_party/uet-htsim/](simulation/third_party) | That simulator (submodule) |
+| [simulation/src/point-to-point/](simulation/src/point-to-point) | **RDMA network model**: NICs, queue pairs, switches, NVSwitches, PFC |
+| [simulation/scratch/](simulation/scratch) | Programs to run, one per cluster, with their inputs, sweeps and checks |
+| [topology/](topology) | Generates an ns-3 program from a `.topo` description |
+| [topology/dsl-frontend/](topology) | The `.topo` grammar, parser and examples (submodule) |
+| [analysis/](analysis) | Upstream's tools for flow completion times and packet traces |
 
-- **QBB/PFC + multi-priority queues**: 8 priority queues, PAUSE/RESUME (PFC-like) handling, and priority-aware scheduling on each port/NIC.
-- **ECN + CNP (QCN-style) feedback**: switch-side ECN marking based on queue occupancy and receiver-side ECN accounting; congestion feedback is carried via CNP packets.
-- **RDMA host stack (QP-level)**: QP/RxQP modeling, window/on-the-fly control, ACK/NACK handling, and multiple NIC congestion-control (CC) modes (e.g., DCQCN/HPCC/TIMELY/DCTCP/HPCC-PINT).
-- **Switch and NVSwitch modeling**: ECMP forwarding, buffer/MMU admission control, PFC trigger/resume logic, and (optional) INT/PINT-style metadata injection for HPCC(-PINT).
+## How a run fits together
 
-## Module map (what each file/class does)
+```
+ .topo ── topology/main.py ──> nodes and links ─┐
+                                                ├─> scratch/<program>.cc
+ schedule XML  (scratch/xml_input) ─────────────┤        │
+ switch JSON   (scratch/json_input) ────────────┘        v
+                                  CollectivesApplication, one per GPU
+                                                │
+                   ┌────────────────────────────┼───────────────────────┐
+          point-to-point GPU link           RDMA model                 UET
+              (ns-3 sockets)         (servers and NVSwitch)   (between servers only)
+```
 
-- **`qbb-net-device.{h,cc}` (`QbbNetDevice`, `RdmaEgressQueue`)**
-  - **What it does**: A QBB-capable net device on top of `PointToPointNetDevice` with 8 priorities. It intercepts receive to honor PFC, schedules transmissions from either:
-    - **host/NIC**: `RdmaEgressQueue` (high-priority ACK/NACK queue + round-robin across QPs), or
-    - **switch port**: `BEgressQueue` round-robin across priority queues.
-    It also supports an NVSwitch “switch acts as host” send path when NVLS is enabled.
-  - **Key attributes**: `QbbEnabled`, `QcnEnabled`, `DynamicThreshold`, `PauseTime`, `NVLS_enable`.
-  - **Key integration callbacks**: `m_rdmaReceiveCb` (deliver non-PFC packets to `RdmaHw`), `m_rdmaSentCb` (per-packet send completion), `m_rdmaPktSent` (update QP pacing/next-available), `m_rdmaLinkDownCb`.
-  - **Where to extend**:
-    - **Scheduling / priority rules**: `DequeueAndTransmit()` and `RdmaEgressQueue::GetNextQindex()`
-    - **PFC behavior**: `Receive()` and `SendPfc()`
+The XML says what each GPU sends, receives and reduces, and in what order. The optional switch JSON says
+which path each flow takes, and where switches copy or sum packets.
 
-- **`qbb-channel.{h,cc}` / `qbb-remote-channel.{h,cc}`**
-  - **What it does**: point-to-point channel for `QbbNetDevice`; `QbbRemoteChannel` uses MPI (`MpiInterface::SendPacket`) for distributed simulations.
-  - **Where to extend**: link behavior/delivery path in `TransmitStart()`.
+## Build and run
 
-- **`switch-node.{h,cc}` (`SwitchNode`)**
-  - **What it does**: switch pipeline (`nodeType = 1`): ECMP forwarding (5-tuple hash), admission control via MMU, PFC pause/resume generation, optional ECN marking, and INT/PINT injection on dequeue (used by HPCC / HPCC-PINT).
-  - **Key attributes**: `EcnEnabled`, `CcMode`, `AckHighPrio`, `MaxRtt`.
-  - **Where to extend**:
-    - **Forwarding / ECMP**: `GetOutDev()`, `EcmpHash()`, `AddTableEntry()`
-    - **ECN / PFC / INT-PINT injection**: `SwitchNotifyDequeue()`
+The XML parser needs libxml2. `rebuild.sh` takes it from the active conda environment and is written for
+Linux. It does a clean rebuild.
 
-- **`switch-mmu.{h,cc}` (`SwitchMmu`)**
-  - **What it does**: switch buffer/MMU model: ingress/egress accounting, shared buffer & headroom, pause/resume decisions, ECN marking probability curve (`kmin/kmax/pmax`), and PFC threshold computation.
-  - **Key config APIs**: `ConfigBufferSize()`, `ConfigHdrm()`, `ConfigNPort()`, `ConfigEcn()`.
-  - **Where to extend**: implement new buffer management / PFC threshold formula / ECN curve here.
+```bash
+git submodule update --init simulation/third_party/uet-htsim
+cd simulation
+./rebuild.sh                                              # or: ./rebuild.sh optimized
 
-- **`nvswitch-node.{h,cc}` (`NVSwitchNode`)**
-  - **What it does**: NVSwitch node model (`nodeType = 2`) used for intra-server GPU communication (paired with the NVLS routing logic in `RdmaHw` / `QbbNetDevice`).
-  - **Where to extend**: NVSwitch forwarding/admission/monitoring (similar entry points to `SwitchNode`, but currently without ECN/INT injection).
+./ns3 run "mini_2gpu_2nic"                                # our alltoall schedule, over RDMA
+./ns3 run "mini_2gpu_2nic --sched=p2p"                    # NCCL's alltoall
+./ns3 run "mini_2gpu_2nic --transport=uet"                # over UET
+./ns3 run "mini_2gpu_2nic --PrintHelp"                    # every option
+```
 
-- **`rdma-hw.{h,cc}` (`RdmaHw`)**
-  - **What it does**: host RDMA core: QP create/delete, packet construction (PPP + IPv4 + UDP + SeqTs), ACK/NACK processing, CNP processing, per-QP CC algorithms, and routing to NIC (including NVSwitch routing tables).
-  - **Key attributes**: `CcMode`, `Mtu`, `MinRate`, `L2ChunkSize`, `L2AckInterval`, `L2BackToZero`, plus CC-specific knobs for DCQCN/TIMELY/DCTCP/HPCC/PINT (see `GetTypeId()`).
-  - **Protocol numbers used (IPv4 Protocol field)**:
-    - **UDP data**: `0x11`
-    - **CNP**: `0xFF`
-    - **PFC**: `0xFE`
-    - **ACK**: `0xFC`
-    - **NACK**: `0xFD`
-  - **Where to extend**:
-    - **Add a new CC algorithm**: add `HandleAckX/UpdateRateX` (and optionally CNP hooks) and dispatch by `m_cc_mode` in `ReceiveAck()`/`ReceiveCnp()`.
-    - **Add/modify routing (including NVSwitch/NVLS)**: `GetNicIdxOfQp()`, `GetNicIdxOfRxQp()`, `AddTableEntry()`, `RedistributeQp()`.
+A run prints its report and writes its traces to `simulation/scratch/logs/`.
 
-- **`rdma-driver.{h,cc}` (`RdmaDriver`)**
-  - **What it does**: wiring layer between `Node`/NICs and `RdmaHw`: builds NIC/QP groups and exposes QP lifecycle traces (`QpComplete`, `SendComplete`).
-  - **Where to extend**: add higher-level observability or app-facing callbacks around QP lifecycle here.
+## Collective layer
 
-- **`rdma-queue-pair.{h,cc}` (`RdmaQueuePair`, `RdmaRxQueuePair`, `RdmaQueuePairGroup`)**
-  - **What it does**: per-QP and per-RxQP state (window, rate, ACKed seq, plus per-CC algorithm state: DCQCN alpha/targetRate, HPCC hop state, TIMELY RTT tracking, DCTCP alpha/ecnCnt, HPCC-PINT state).
-  - **Where to extend**: if your new CC needs extra per-QP state, add it here.
+In [simulation/src/distributed-ml/](simulation/src/distributed-ml):
 
-- **Headers / utilities**
-  - **`qbb-header.{h,cc}`**: ACK/NACK header (PG/seq/CNP-flag + optional INT header).
-  - **`cn-header.{h,cc}`**: CNP header (feedback fields: `fid/qIndex/ecnbits/qfb/total`).
-  - **`pause-header.{h,cc}`**: PFC pause header (`time/qlen/qindex`).
-  - **`pint.{h,cc}`**: PINT encode/decode utilities.
-  - **`trace-format.h`**: binary trace record structure `TraceFormat` used by offline analyzers.
+| File | Role |
+|---|---|
+| [model/collectives.h](simulation/src/distributed-ml/model/collectives.h), [.cc](simulation/src/distributed-ml/model/collectives.cc) | `CollectivesApplication` executes one GPU's threadblocks and steps, modelled on the MSCCL kernel. `MscclChannel` holds its connections to other GPUs. |
+| [model/algo_topology.h](simulation/src/distributed-ml/model/algo_topology.h), [.cc](simulation/src/distributed-ml/model/algo_topology.cc) | `AlgoTopology` parses the schedule XML and the switch JSON, and installs the switch rules. |
+| [model/msccl.h](simulation/src/distributed-ml/model/msccl.h) | The schedule's data structures and size limits, adapted from MSCCL |
+| [model/gpu.h](simulation/src/distributed-ml/model/gpu.h) | `GPU`, the node type that holds a schedule |
+| [model/collective-tests.h](simulation/src/distributed-ml/model/collective-tests.h) | `CollectiveTester` fills the input buffers and checks the outputs after the run (`--correctness`). |
+| [model/collective-layout.h](simulation/src/distributed-ml/model/collective-layout.h) | Who holds what in a variable-size collective, from the XML's `.layout.json` |
+| [model/fabric-connection.h](simulation/src/distributed-ml/model/fabric-connection.h) | `FabricConnection`, the interface RDMA and UET share |
+| [model/uet-transport.h](simulation/src/distributed-ml/model/uet-transport.h) | `UetTransport` reads the ns-3 topology and opens UET connections on it. |
+| [helper/rdma-fabric-helper.h](simulation/src/distributed-ml/helper/rdma-fabric-helper.h) | `RdmaFabricHelper` sets up addresses, ECMP routes, windows and switch buffers for any topology. |
 
-## Where to implement new features (quick guide)
+The programs run allgather, alltoall, reduce-scatter and reduce, plus the variable-size allgatherv,
+alltoallv and reduce_scatterv (`--coll`).
 
-- **Add a new host-side congestion control (CC)**
-  - **Primary**: `rdma-hw.{h,cc}` (algorithm + dispatch by `CcMode`)
-  - **Often needed**: `rdma-queue-pair.h` (new per-QP state)
-  - **If switch feedback is required**: `switch-node.cc` (INT/PINT or new markings)
+## UET wrapper
 
-- **Change switch behavior (buffer/ECN/PFC)**
-  - **Primary**: `switch-mmu.{h,cc}` (thresholds/curves/formulas)
-  - **Where marking/injection happens**: `switch-node.cc::SwitchNotifyDequeue()`
-  - **Where admission/priority is applied**: `switch-node.cc::SendToDev()`
+[simulation/src/uet/](simulation/src/uet) drives [uet-htsim](https://github.com/ultraethernet/uet-htsim)
+from ns-3's event loop and adds persistent connections, in-order delivery and credits. It carries traffic
+between servers only. NVLink traffic stays in the ns-3 model. Flow ids, NIC pins and rates in a schedule
+do not apply, and switch multicast and in-switch reduction are not supported.
 
-- **Introduce a new control packet/header**
-  - **Primary**: add a new `*Header` in `model/` (follow `CnHeader` / `PauseHeader`)
-  - **Parsing/dispatch**: usually in `QbbNetDevice::Receive()` (device-level) or `RdmaHw::Receive()` (host stack)
-  - **Note**: if you need it parsed by `CustomHeader`, you’ll also need to extend the `custom-header` implementation (outside this folder).
+Its [README](simulation/src/uet/README.md) covers the design, the options, what is modelled, and
+`scratch/uet_check.sh`, which compares it with the consortium's own program.
 
-# Contact us
+## Extensions to the RDMA network model
 
-Please email Gang Lu (yunding.lg@alibaba-inc.com), Feiyang Xue (xuefeiyang.xfy@alibaba-inc.com) or Qingxu Li (qingxu.lqx@alibaba-inc.com) if you have any questions.
+All in [simulation/src/point-to-point/model/](simulation/src/point-to-point/model) unless noted. For the
+model itself, see its [README](simulation/src/point-to-point/README.md).
 
-Welcome to join the SimAI community chat groups, with the DingTalk group on the left and the WeChat group on the right.
+| Extension | Where |
+|---|---|
+| **Routing by flow id**: switches send a flow where the JSON says, instead of by ECMP hash | `switch-node`; the header is `msccl-flow-id-header` in [src/network/utils/](simulation/src/network/utils) |
+| **Switch multicast**: switches copy a packet to several receivers | `switch-node`; acknowledgements in `rdma-hw`, `rdma-queue-pair` |
+| **In-switch reduction**: switches sum the packets of several senders | `switch-node` |
+| **Persistent queue pairs**: many messages per connection, several in flight, optional receiver credits | `rdma-queue-pair`, `rdma-hw` |
+| **Rate pacing**: each message is sent at the rate its schedule step gives | `rdma-hw` (`UpdateNextAvail`) |
+| **NIC choice** on GPUs with several NICs: from the schedule, striped over all, or round-robin | `rdma-hw` (`ResolveNic`), `NicSelection` in `collectives.h` |
+| **Ack coalescing**, with senders able to request an ack | `rdma-hw` |
+| **Lossless NVSwitch**: never drops or pauses | `nvswitch-node` |
 
-<div style="display: flex; justify-content: flex-start; align-items: center; gap: 20px; margin-left: 20px;">
-    <img src="./docs/images/simai_dingtalk.jpg" alt="SimAI DingTalk" style="width: 300px; height: auto;">
-    <img src="./docs/images/simai_wechat.jpg" alt="SimAI WeChat" style="width: 300px; height: auto;">
-</div>
+[simulation/src/p4/](simulation/src/p4) is unfinished and left out of the build.
 
-<br/>
+## Programs, inputs and scripts
+
+In [simulation/scratch/](simulation/scratch), each `.cc` file is one program. Start with these:
+
+| Program | Cluster |
+|---|---|
+| `mini_1gpu_1nic`, `mini_2gpu_1nic`, `mini_2gpu_2nic` | 4 or 8 GPUs on a small 2:1 leaf-spine network; quick to run |
+| `rail_optimized_256gpu_dual_plane` | 256 GPUs, rail-optimized, two network planes |
+| `pod_tapered_256gpu` | 256 GPUs in 4 pods, 8:1 oversubscribed between pods |
+| `dual_plane_hetero` | 96 GPUs, two planes |
+| `hetero_case1`, `hetero_case2` | Mixed GPU generations; pick the network with `--scenario` |
+| `testbed_3node` | Our 3-node hardware testbed |
+| `forestcoll_a100_16gpu`, `syccl_a100_32gpu` | The testbeds of the ForestColl and SyCCL papers |
+
+All but `rail_optimized_256gpu_dual_plane` and `dual_plane_hetero` share their options and reports through
+[mini_harness.h](simulation/scratch/mini_harness.h). Most of the other programs are earlier examples.
+
+| Path in `scratch/` | Contents |
+|---|---|
+| `xml_input/`, `json_input/` | Schedules and switch rules. `xml_input/gen_nccl_*.py` write NCCL's own schedules. |
+| `sweep_dual_plane_features.py` | Sweeps message sizes with features switched on and off |
+| `sweep_testbed.py` | Runs the testbed schedules and compares them with hardware results |
+| `import_teccl_*.py` | Copy schedules in from a TE-CCL checkout |
+| `check_congestion.py`, `check_plane_balance.py` | Find congestion in a run's traces, or overload in a schedule |
+| `rdma_regression.sh`, `uet_check.sh`, `vcoll_check.sh` | Regression checks: the RDMA path, UET, variable-size collectives |
+| `logs/`, `sweep_results/` | Output |
+
+## Adding a cluster
+
+```bash
+git submodule update --init topology/dsl-frontend         # uses an SSH URL
+pip install lark
+python topology/main.py topology/dsl-frontend/examples/mini_2gpu_2nic.topo
+```
+
+This writes `topology/output/mini_2gpu_2nic.cc`, which builds the nodes, links and routes. Copy it to
+`simulation/scratch/` and add the run itself, as [mini_2gpu_2nic.cc](simulation/scratch/mini_2gpu_2nic.cc)
+does with `mini_harness.h`. The language is described in the
+[dsl-frontend README](https://github.com/Woooooffy/topology-dsl-frontend).
+
+## License
+
+GPL v2, as ns-3. See [LICENSE](LICENSE).
