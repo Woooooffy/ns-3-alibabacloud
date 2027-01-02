@@ -21,13 +21,24 @@ trap 'rm -rf "$work"; rm -f "$sim/scratch/logs/"*"$label"*' EXIT
 echo "building htsim_uec ..."
 cp -R "$sim/third_party/uet-htsim/htsim/sim" "$work/htsim" # its build writes into its sources
 # Its main() sets up several planes in full, but then stops at an assert whose own comment says it can be
-# removed "if all the planes have the same tiers", as they do here. Nothing else is touched.
-python3 - "$work/htsim/datacenter/main_uec.cpp" <<'PY'
+# removed "if all the planes have the same tiers", as they do here. And it gets the one fix of ours that
+# changes its results, which takes the round-trip time of a NACK only if its packet was sent once (fix 2
+# in src/uet/CMakeLists.txt). Nothing else is touched.
+python3 - "$work/htsim/datacenter/main_uec.cpp" "$work/htsim/uec.cpp" <<'PY'
 import re, sys
 source = open(sys.argv[1]).read()
 source, n = re.subn(r"(you can remove this check\." + '"' + r" << endl;\n\s*)assert\(false\);", r"\1", source)
 assert n == 1, "main_uec.cpp has changed: look for the multi-plane check"
 open(sys.argv[1], "w").write(source)
+source = open(sys.argv[2]).read()
+for old, new in (("if (update_base_rtt_on_nack) {",
+                  "auto nack_rtx = _rtx_times.find(seqno);\n"
+                  "    bool nack_ts_valid = nack_rtx != _rtx_times.end() && nack_rtx->second == 0;\n"
+                  "    if (update_base_rtt_on_nack && nack_ts_valid) {"),
+                 ("if(raw_rtt >= _base_rtt) {", "if(nack_ts_valid && raw_rtt >= _base_rtt) {")):
+    assert source.count(old) == 1, "uec.cpp has changed: look for the NACK's round-trip time"
+    source = source.replace(old, new)
+open(sys.argv[2], "w").write(source)
 PY
 cmake -S "$work/htsim" -B "$work/build" -DCMAKE_BUILD_TYPE=Release >"$work/cmake.log" 2>&1 &&
     cmake --build "$work/build" --target htsim_uec -j 8 >>"$work/cmake.log" 2>&1 ||
